@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{PI, TAU};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -9,7 +10,7 @@ use eframe::egui::{
     Sense, Shape, Stroke, Vec2, vec2,
 };
 use gpu_port_check::display::{self, ActiveMode, ConnectorKind, Gpu, Port, PortKey, VENDOR_NVIDIA};
-use gpu_port_check::pattern;
+use gpu_port_check::pattern::{self, ConfirmResult};
 
 // ---------- palette ----------
 const BG: Color32 = Color32::from_rgb(12, 14, 18);
@@ -25,6 +26,10 @@ const RED: Color32 = Color32::from_rgb(248, 113, 113);
 const ACCENT: Color32 = Color32::from_rgb(118, 214, 120);
 
 const POLL_EVERY: Duration = Duration::from_millis(1000);
+/// How long the "Can you see this picture?" prompt waits before assuming no picture.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
+/// Connects/disconnects within this window that mean the link is unstable.
+const FLAP_WINDOW: Duration = Duration::from_secs(60);
 
 fn kind_color(k: ConnectorKind) -> Color32 {
     match k {
@@ -63,15 +68,111 @@ fn letter(i: usize) -> String {
     char::from(b'A' + (i % 26) as u8).to_string()
 }
 
+/// What we know about the picture on a port that Windows drove a signal through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortState {
+    /// Windows sends a signal; nobody confirmed the picture (e.g. already plugged at start).
+    Unconfirmed,
+    /// The "Can you see this?" prompt is open on that monitor.
+    Waiting,
+    /// The user confirmed the picture.
+    Confirmed,
+    /// Windows sends a signal but nobody confirmed a picture: the monitor probably
+    /// shows "no signal" (rejected mode, bad cable/adapter, wrong input selected).
+    NoPicture,
+    /// The user saw a picture but marked it as bad.
+    Problem,
+}
+
+impl PortState {
+    fn counts(self) -> bool {
+        matches!(self, Self::Unconfirmed | Self::Confirmed)
+    }
+    fn bad(self) -> bool {
+        matches!(self, Self::NoPicture | Self::Problem)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unconfirmed => "signal sent",
+            Self::Waiting => "waiting for answer",
+            Self::Confirmed => "picture confirmed",
+            Self::NoPicture => "no picture",
+            Self::Problem => "problem",
+        }
+    }
+    fn color(self) -> Color32 {
+        match self {
+            Self::Unconfirmed | Self::Confirmed => GREEN,
+            Self::Waiting => AMBER,
+            Self::NoPicture | Self::Problem => RED,
+        }
+    }
+}
+
+/// Signs of a cable / adapter / monitor problem that Windows can see.
+fn diagnose(p: &Port, flaps: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if p.connected && !p.edid_ok {
+        out.push(
+            "The monitor's identity (EDID) couldn't be read. Usually a damaged cable, a cheap passive \
+             adapter or a loose plug."
+                .to_string(),
+        );
+    }
+    if matches!(p.kind, ConnectorKind::Dvi | ConnectorKind::Vga) {
+        out.push(format!(
+            "Connected through a {} adapter. Passive adapters often limit the resolution or give no signal at all.",
+            p.kind.label()
+        ));
+    }
+    if let (Some(m), Some(n)) = (&p.active, &p.native) {
+        let mut parts = Vec::new();
+        if (m.signal_width as u64) * (m.signal_height as u64) < (n.width as u64) * (n.height as u64)
+        {
+            parts.push(format!(
+                "the signal is {}×{}, below the monitor's native {}×{}",
+                m.signal_width, m.signal_height, n.width, n.height
+            ));
+        }
+        if n.refresh_hz > 0.0 && m.refresh_hz + 1.5 < n.refresh_hz {
+            parts.push(format!(
+                "{:.0} Hz is below the monitor's {:.0} Hz",
+                m.refresh_hz.round(),
+                n.refresh_hz.round()
+            ));
+        }
+        if !parts.is_empty() {
+            let mut t = parts.join(" and ");
+            t[..1].make_ascii_uppercase();
+            out.push(format!(
+                "{t}. A cable or adapter without enough bandwidth often causes this (or it was lowered in Windows settings)."
+            ));
+        }
+    }
+    if flaps >= 3 {
+        out.push(format!(
+            "The connection dropped {flaps} times in the last minute. Reseat or replace the cable/adapter."
+        ));
+    }
+    out
+}
+
 struct Verified {
     order: usize,
     kind: ConnectorKind,
     monitor: String,
     mode: String,
     color: String,
-    /// The user saw a bad picture (artifacts, flicker, drop-outs) on this port.
-    problem: bool,
+    state: PortState,
+    /// Cable/adapter warnings seen on this port during the test.
+    warnings: Vec<String>,
     at: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alert {
+    Good,
+    Bad,
 }
 
 struct LogLine {
@@ -92,7 +193,12 @@ struct App {
     log: Vec<LogLine>,
     first_poll: bool,
     sound: bool,
-    alert_pending: bool,
+    alerts: Vec<Alert>,
+    /// Ask "Can you see this picture?" on each newly connected port.
+    confirm_each: bool,
+    pending: Vec<(PortKey, Receiver<ConfirmResult>)>,
+    /// Recent connect/disconnect times per port, to spot unstable links.
+    flaps: BTreeMap<PortKey, Vec<Instant>>,
 }
 
 impl App {
@@ -111,7 +217,10 @@ impl App {
             log: Vec::new(),
             first_poll: true,
             sound: true,
-            alert_pending: false,
+            alerts: Vec::new(),
+            confirm_each: true,
+            pending: Vec::new(),
+            flaps: BTreeMap::new(),
         };
         app.poll();
         app
@@ -158,34 +267,67 @@ impl App {
         // Diff against the previous poll to produce activity + verification.
         let mut now: BTreeMap<PortKey, String> = BTreeMap::new();
         let mut events = Vec::new();
-        for g in &self.gpus {
-            for p in &g.ports {
-                if !p.connected {
-                    continue;
-                }
-                let name = p.monitor.clone().unwrap_or_default();
-                now.insert(p.key, name.clone());
-                if !self.first_poll && !self.seen.contains_key(&p.key) {
-                    events.push((
-                        format!("Monitor connected on {}: {}", p.kind.label(), name),
-                        TEXT,
-                    ));
-                }
-                if let Some(m) = &p.active {
-                    if m.width > 0 && !self.verified.contains_key(&p.key) {
-                        let order = self.verified.len();
-                        self.verified.insert(
-                            p.key,
-                            Verified {
-                                order,
-                                kind: p.kind,
-                                monitor: name.clone(),
-                                mode: mode_text(m),
-                                color: color_text(p),
-                                at: now_hms(),
-                                problem: false,
+        let mut to_confirm: Vec<Port> = Vec::new();
+        let cutoff = Instant::now() - FLAP_WINDOW;
+        for times in self.flaps.values_mut() {
+            times.retain(|t| *t > cutoff);
+        }
+        let ports: Vec<Port> = self
+            .gpus
+            .iter()
+            .flat_map(|g| g.ports.iter().cloned())
+            .collect();
+        for p in &ports {
+            if !p.connected {
+                continue;
+            }
+            let name = p.monitor.clone().unwrap_or_default();
+            now.insert(p.key, name.clone());
+            let newly = !self.first_poll && !self.seen.contains_key(&p.key);
+            if newly {
+                events.push((
+                    format!("Monitor connected on {}: {}", p.kind.label(), name),
+                    TEXT,
+                ));
+                self.flaps.entry(p.key).or_default().push(Instant::now());
+            }
+            let flaps = self.flaps.get(&p.key).map(|t| t.len()).unwrap_or(0);
+            let warnings = diagnose(p, flaps);
+            let Some(m) = p.active.as_ref().filter(|m| m.width > 0) else {
+                continue;
+            };
+            match self.verified.get_mut(&p.key) {
+                None => {
+                    let order = self.verified.len();
+                    let ask = self.confirm_each && !self.first_poll;
+                    self.verified.insert(
+                        p.key,
+                        Verified {
+                            order,
+                            kind: p.kind,
+                            monitor: name.clone(),
+                            mode: mode_text(m),
+                            color: color_text(p),
+                            state: if ask {
+                                PortState::Waiting
+                            } else {
+                                PortState::Unconfirmed
                             },
-                        );
+                            warnings: warnings.clone(),
+                            at: now_hms(),
+                        },
+                    );
+                    if ask {
+                        events.push((
+                            format!(
+                                "Port {} ({}): signal sent, asking on that monitor whether the picture shows",
+                                letter(order),
+                                p.kind.label()
+                            ),
+                            AMBER,
+                        ));
+                        to_confirm.push(p.clone());
+                    } else {
                         events.push((
                             format!(
                                 "Port {} verified · {} · {}",
@@ -196,11 +338,26 @@ impl App {
                             GREEN,
                         ));
                         if !self.first_poll {
-                            self.alert_pending = true;
+                            self.alerts.push(Alert::Good);
                         }
                     }
                 }
+                Some(v) => {
+                    for w in &warnings {
+                        if !v.warnings.contains(w) {
+                            v.warnings.push(w.clone());
+                        }
+                    }
+                    // Re-plugged after a failed check: ask again.
+                    if newly && v.state == PortState::NoPicture && self.confirm_each {
+                        v.state = PortState::Waiting;
+                        to_confirm.push(p.clone());
+                    }
+                }
             }
+        }
+        for p in to_confirm {
+            self.start_confirm(&p);
         }
         if !self.first_poll {
             for (k, name) in &self.seen {
@@ -211,6 +368,7 @@ impl App {
                         .map(|v| v.kind.label())
                         .unwrap_or("a port");
                     events.push((format!("Monitor disconnected from {kind} ({name})"), MUTED));
+                    self.flaps.entry(*k).or_default().push(Instant::now());
                 }
             }
         }
@@ -222,6 +380,92 @@ impl App {
         }
         self.seen = now;
         self.first_poll = false;
+    }
+}
+
+impl App {
+    /// Opens the full-screen "Can you see this picture?" prompt on that port's monitor.
+    fn start_confirm(&mut self, p: &Port) {
+        let Some(m) = p.active.as_ref().filter(|m| m.width > 0) else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let order = self.verified.get(&p.key).map(|v| v.order).unwrap_or(0);
+        if let Some(v) = self.verified.get_mut(&p.key) {
+            v.state = PortState::Waiting;
+        }
+        pattern::open(pattern::PatternRequest {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            title: format!(
+                "{} · Port {}  ·  {}",
+                p.kind.label(),
+                letter(order),
+                p.monitor.clone().unwrap_or_default()
+            ),
+            subtitle: String::new(),
+            start_mode: 0,
+            confirm: Some((tx, CONFIRM_TIMEOUT)),
+        });
+        self.pending.retain(|(k, _)| *k != p.key);
+        self.pending.push((p.key, rx));
+    }
+
+    /// Collects answers from open confirm prompts.
+    fn check_confirms(&mut self) {
+        let mut results = Vec::new();
+        self.pending.retain(|(k, rx)| match rx.try_recv() {
+            Ok(r) => {
+                results.push((*k, Some(r)));
+                false
+            }
+            Err(TryRecvError::Disconnected) => {
+                results.push((*k, None));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+        });
+        for (k, r) in results {
+            let connected = self.seen.contains_key(&k);
+            let Some(v) = self.verified.get_mut(&k) else {
+                continue;
+            };
+            let port = format!("Port {} ({})", letter(v.order), v.kind.label());
+            let (state, msg, color, alert) = match r {
+                Some(ConfirmResult::Yes) => (
+                    PortState::Confirmed,
+                    format!("{port}: picture confirmed"),
+                    GREEN,
+                    Some(Alert::Good),
+                ),
+                Some(ConfirmResult::Problem) => (
+                    PortState::Problem,
+                    format!("{port}: picture shows but looks wrong"),
+                    RED,
+                    Some(Alert::Bad),
+                ),
+                Some(ConfirmResult::Timeout) if connected => (
+                    PortState::NoPicture,
+                    format!("{port}: no answer, the monitor is probably not showing the signal"),
+                    RED,
+                    Some(Alert::Bad),
+                ),
+                // Unplugged before answering, or the prompt was closed.
+                _ => (
+                    PortState::Unconfirmed,
+                    format!("{port}: picture not confirmed"),
+                    MUTED,
+                    None,
+                ),
+            };
+            v.state = state;
+            self.push_log(msg, color);
+            if let Some(a) = alert {
+                self.alerts.push(a);
+            }
+        }
     }
 }
 
@@ -336,6 +580,18 @@ fn progress_ring(ui: &mut egui::Ui, done: u32, total: u32) {
     );
 }
 
+fn warning_list(ui: &mut egui::Ui, warnings: &[String]) {
+    for w in warnings {
+        Frame::new()
+            .fill(AMBER.gamma_multiply(0.10))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.label(RichText::new(w).size(12.0).color(AMBER));
+            });
+    }
+}
+
 fn desktop_dir() -> std::path::PathBuf {
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     unsafe {
@@ -375,20 +631,36 @@ impl eframe::App for App {
         if self.last_poll.elapsed() >= POLL_EVERY {
             self.poll();
         }
-        if std::mem::take(&mut self.alert_pending) {
-            // Handy when you're behind the PC swapping cables: a chime + taskbar flash.
+        self.check_confirms();
+        // Handy when you're behind the PC swapping cables: a chime (good) or an
+        // error sound (bad), plus a taskbar flash.
+        let alerts = std::mem::take(&mut self.alerts);
+        if let Some(worst) = alerts.iter().copied().max_by_key(|a| *a == Alert::Bad) {
             if self.sound {
+                use windows::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONHAND};
+                let kind = if worst == Alert::Bad {
+                    MB_ICONHAND
+                } else {
+                    MB_ICONASTERISK
+                };
                 unsafe {
-                    let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
-                        windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK,
-                    );
+                    let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(kind);
                 }
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
+                if worst == Alert::Bad {
+                    egui::UserAttentionType::Critical
+                } else {
+                    egui::UserAttentionType::Informational
+                },
             ));
         }
-        ctx.request_repaint_after(POLL_EVERY);
+        // Poll faster while a prompt is open so its answer shows up at once.
+        ctx.request_repaint_after(if self.pending.is_empty() {
+            POLL_EVERY
+        } else {
+            Duration::from_millis(200)
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -490,7 +762,11 @@ impl App {
                     }
                 }
                 ui.checkbox(&mut self.sound, "Sound")
-                    .on_hover_text("Play a chime when a new port is verified");
+                    .on_hover_text("Chime when a port works, error sound when it doesn't");
+                ui.checkbox(&mut self.confirm_each, "Confirm picture").on_hover_text(
+                    "When a new port lights up, ask on that monitor whether the picture shows. \
+                     No answer in 20 seconds = no picture (the monitor is probably rejecting the signal).",
+                );
                 if ui
                     .add(Button::new("Reset test"))
                     .on_hover_text("Clear the verified ports and start over")
@@ -551,14 +827,21 @@ impl App {
         let kinds_verified: Vec<ConnectorKind> = self
             .verified_for(gpu)
             .iter()
-            .filter(|(_, v)| !v.problem)
+            .filter(|(_, v)| v.state.counts())
             .map(|(_, v)| v.kind)
             .collect();
         let problems: Vec<String> = self
             .verified_for(gpu)
             .iter()
-            .filter(|(_, v)| v.problem)
-            .map(|(_, v)| format!("Port {} ({})", letter(v.order), v.kind.label()))
+            .filter(|(_, v)| v.state.bad())
+            .map(|(_, v)| {
+                format!(
+                    "Port {} ({}, {})",
+                    letter(v.order),
+                    v.kind.label(),
+                    v.state.label()
+                )
+            })
             .collect();
         let count = |k: ConnectorKind| kinds_verified.iter().filter(|v| **v == k).count() as u32;
         let total_expected: u32 = self.expected.values().sum();
@@ -619,7 +902,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(format!(
-                            "Marked as faulty: {}. Try another cable and monitor before blaming the card.",
+                            "Not working: {}. Check the monitor's input source, then try another cable and avoid passive adapters before blaming the card.",
                             problems.join(", ")
                         ))
                         .color(RED)
@@ -674,16 +957,26 @@ impl App {
             });
             return;
         }
+        let mut recheck: Option<Port> = None;
         ui.horizontal_wrapped(|ui| {
             for p in connected {
-                self.port_card(ui, p);
+                if self.port_card(ui, p) {
+                    recheck = Some(p.clone());
+                }
             }
         });
+        if let Some(p) = recheck {
+            self.start_confirm(&p);
+        }
     }
 
-    fn port_card(&self, ui: &mut egui::Ui, p: &Port) {
+    fn port_card(&self, ui: &mut egui::Ui, p: &Port) -> bool {
         let kc = kind_color(p.kind);
         let v = self.verified.get(&p.key);
+        let state = v.map(|v| v.state);
+        let flaps = self.flaps.get(&p.key).map(|t| t.len()).unwrap_or(0);
+        let warnings = diagnose(p, flaps);
+        let mut recheck = false;
         card(PANEL).show(ui, |ui| {
             ui.set_width(330.0);
             ui.vertical(|ui| {
@@ -704,9 +997,23 @@ impl App {
                     if !ct.is_empty() {
                         ui.label(RichText::new(ct).size(12.5).color(MUTED));
                     }
+                    if state == Some(PortState::NoPicture) {
+                        ui.label(
+                            RichText::new(
+                                "Windows sends a signal but no picture was confirmed. Check the monitor's input \
+                                 source; the monitor may be rejecting the signal, or the cable/adapter is failing.",
+                            )
+                            .size(12.5)
+                            .color(RED),
+                        );
+                    }
+                    warning_list(ui, &warnings);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        pill(ui, "Signal OK", GREEN);
+                        match state {
+                            Some(s) if s != PortState::Unconfirmed => pill(ui, s.label(), s.color()),
+                            _ => pill(ui, "Signal OK", GREEN),
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let b = Button::new(RichText::new("Test pattern").color(Color32::from_rgb(10, 20, 12)).strong())
                                 .fill(ACCENT)
@@ -725,7 +1032,16 @@ impl App {
                                     ),
                                     subtitle: format!("{}  —  if you can read this, the port works", mode_text(m)),
                                     start_mode: 0,
+                                    confirm: None,
                                 });
+                            }
+                            if state != Some(PortState::Waiting)
+                                && ui
+                                    .button("Check picture")
+                                    .on_hover_text("Ask on that monitor whether the picture shows (20 s)")
+                                    .clicked()
+                            {
+                                recheck = true;
                             }
                         });
                     });
@@ -736,6 +1052,7 @@ impl App {
                             .size(12.5)
                             .color(MUTED),
                     );
+                    warning_list(ui, &warnings);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         pill(ui, "Detected · no picture", AMBER);
@@ -749,10 +1066,19 @@ impl App {
             }
             });
         });
+        recheck
     }
 
     fn verified_list(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
-        let rows: Vec<(PortKey, usize, ConnectorKind, String, String, bool)> = self
+        let rows: Vec<(
+            PortKey,
+            usize,
+            ConnectorKind,
+            String,
+            String,
+            PortState,
+            Vec<String>,
+        )> = self
             .verified_for(gpu)
             .iter()
             .map(|(k, v)| {
@@ -767,7 +1093,8 @@ impl App {
                     v.kind,
                     format!("{}  ·  {}{extra}", v.monitor, v.mode),
                     v.at.clone(),
-                    v.problem,
+                    v.state,
+                    v.warnings.clone(),
                 )
             })
             .collect();
@@ -783,11 +1110,12 @@ impl App {
                 ui.label(RichText::new("Nothing verified yet.").color(FAINT));
                 return;
             }
-            for (i, (key, order, kind, desc, at, problem)) in rows.iter().enumerate() {
+            for (i, (key, order, kind, desc, at, state, warnings)) in rows.iter().enumerate() {
                 if i > 0 {
                     ui.separator();
                 }
-                let tone = if *problem { RED } else { GREEN };
+                let problem = &state.bad();
+                let tone = state.color();
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 14.0, tone.gamma_multiply(0.16));
@@ -805,19 +1133,28 @@ impl App {
                             toggle = Some(*key);
                         }
                         ui.label(RichText::new(format!("verified {at}")).size(12.0).color(FAINT));
-                        if *problem {
-                            pill(ui, "problem", RED);
-                        } else if gpu.ports.iter().any(|p| p.key == *key && p.connected) {
+                        pill(ui, state.label(), state.color());
+                        if !*problem && gpu.ports.iter().any(|p| p.key == *key && p.connected) {
                             pill(ui, "connected", GREEN);
                         }
                     });
                 });
+                if !warnings.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(40.0);
+                        ui.vertical(|ui| warning_list(ui, warnings));
+                    });
+                }
             }
         });
         if let Some(k) = toggle {
             if let Some(v) = self.verified.get_mut(&k) {
-                v.problem = !v.problem;
-                let msg = if v.problem {
+                v.state = if v.state.bad() {
+                    PortState::Unconfirmed
+                } else {
+                    PortState::Problem
+                };
+                let msg = if v.state.bad() {
                     "marked as faulty"
                 } else {
                     "problem cleared"
@@ -839,17 +1176,17 @@ impl App {
                 .replace('>', "&gt;")
         };
         let verified = self.verified_for(gpu);
-        let problems = verified.iter().filter(|(_, v)| v.problem).count();
+        let problems = verified.iter().filter(|(_, v)| v.state.bad()).count();
         let ok_kind = |k: ConnectorKind| {
             verified
                 .iter()
-                .filter(|(_, v)| v.kind == k && !v.problem)
+                .filter(|(_, v)| v.kind == k && v.state.counts())
                 .count() as u32
         };
         let total: u32 = self.expected.values().sum();
         let done: u32 = self.expected.iter().map(|(k, n)| ok_kind(*k).min(*n)).sum();
         let (verdict, vclass) = if problems > 0 {
-            (format!("{problems} port(s) marked as faulty"), "bad")
+            (format!("{problems} port(s) not working"), "bad")
         } else if done >= total && total > 0 {
             ("All expected ports work".to_string(), "good")
         } else {
@@ -862,19 +1199,24 @@ impl App {
         let mut rows = String::new();
         for (_, v) in &verified {
             rows += &format!(
-                "<tr><td><b>Port {}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>\n",
+                "<tr><td><b>Port {}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td class=\"muted\">{}</td></tr>\n",
                 letter(v.order),
                 v.kind.label(),
                 esc(&v.monitor),
                 esc(&v.mode),
                 esc(&v.color),
                 v.at,
-                if v.problem { "bad" } else { "good" },
-                if v.problem { "Problem" } else { "OK" }
+                match v.state {
+                    s if s.bad() => "bad",
+                    PortState::Waiting => "warn",
+                    _ => "good",
+                },
+                v.state.label(),
+                esc(&v.warnings.join(" "))
             );
         }
         if rows.is_empty() {
-            rows = "<tr><td colspan=7 class=muted>No port was verified.</td></tr>".into();
+            rows = "<tr><td colspan=8 class=muted>No port was verified.</td></tr>".into();
         }
         let expected: Vec<String> = self
             .expected
@@ -898,9 +1240,9 @@ th{{color:#8a92a3;font-weight:600;font-size:13px}}</style></head><body><div clas
 <div class="card"><div class="verdict {vclass}">{verdict}</div>
 <p><b>{gpu}</b><br><span class="muted">Driver {drv} · {vram} · {outs} outputs reported by the driver</span></p>
 <p class="muted">{expected}</p></div>
-<div class="card"><table><tr><th>Port</th><th>Type</th><th>Monitor</th><th>Mode</th><th>Colour</th><th>Verified</th><th>Result</th></tr>
+<div class="card"><table><tr><th>Port</th><th>Type</th><th>Monitor</th><th>Mode</th><th>Colour</th><th>Verified</th><th>Result</th><th>Notes</th></tr>
 {rows}</table></div>
-<p class="muted">A port is verified when Windows drives a picture through it. "Problem" means the tester saw a bad picture on that port.</p>
+<p class="muted">"Signal sent": Windows drives a signal through the port. "Picture confirmed": the tester saw the picture. "No picture": nobody confirmed a picture within 20 seconds, so the monitor probably rejected the signal or the cable/adapter failed. "Problem": the tester saw a bad picture.</p>
 </div></body></html>"#,
             ver = env!("CARGO_PKG_VERSION"),
             gpu = esc(&gpu.name),
@@ -926,6 +1268,41 @@ th{{color:#8a92a3;font-weight:600;font-size:13px}}</style></head><body><div clas
 
     fn details(&self, ui: &mut egui::Ui, gpu: &Gpu) {
         ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new("No picture? Troubleshooting").color(MUTED))
+            .default_open(false)
+            .show(ui, |ui| {
+                card(PANEL).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (title, body) in [
+                        (
+                            "Nothing shows up here when you plug in",
+                            "The port, cable or adapter isn't making contact, or the monitor is off. Push the plug \
+                             in firmly, try another cable, and try the same cable on a port that already worked.",
+                        ),
+                        (
+                            "It shows up here, but the monitor says \"No signal\"",
+                            "Windows is sending a signal the monitor won't take. Select the right input on the \
+                             monitor, lower the refresh rate in Windows, replace the cable, and avoid passive \
+                             DisplayPort→HDMI adapters (use an active one for 4K/HDR). HDMI→DisplayPort needs an \
+                             active, powered adapter.",
+                        ),
+                        (
+                            "Lower resolution or refresh than the monitor supports",
+                            "The cable or adapter can't carry enough bandwidth. Use a certified DisplayPort 1.4 or \
+                             HDMI 2.1 (Ultra High Speed) cable without adapters.",
+                        ),
+                        (
+                            "The picture keeps dropping out or flickers",
+                            "Loose or damaged cable, or a worn port. Run the motion test pattern and wiggle the \
+                             plug gently: if the picture cuts out, try another cable before blaming the port.",
+                        ),
+                    ] {
+                        ui.label(RichText::new(title).strong());
+                        ui.label(RichText::new(body).size(12.5).color(MUTED));
+                        ui.add_space(4.0);
+                    }
+                });
+            });
         egui::CollapsingHeader::new(RichText::new("Activity").color(MUTED))
             .default_open(true)
             .show(ui, |ui| {

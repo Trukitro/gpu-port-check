@@ -76,6 +76,17 @@ pub struct ActiveMode {
     pub x: i32,
     pub y: i32,
     pub gdi_name: String,
+    /// Resolution and refresh of the actual video signal on the cable.
+    pub signal_width: u32,
+    pub signal_height: u32,
+}
+
+/// The monitor's native ("preferred") mode, read from its EDID.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +100,10 @@ pub struct Port {
     pub active: Option<ActiveMode>,
     /// Colour depth and HDR state of the link, when a monitor is connected.
     pub color: Option<ColorInfo>,
+    /// False when a monitor is connected but its EDID (identity) could not be
+    /// read: a classic sign of a bad cable or a cheap passive adapter.
+    pub edid_ok: bool,
+    pub native: Option<NativeMode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +240,31 @@ fn query(
 struct TargetName {
     monitor: String,
     tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
+    edid_valid: bool,
+}
+
+fn preferred_mode(adapter: LUID, id: u32) -> Option<NativeMode> {
+    unsafe {
+        let mut req = DISPLAYCONFIG_TARGET_PREFERRED_MODE::default();
+        req.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+        req.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32;
+        req.header.adapterId = adapter;
+        req.header.id = id;
+        if DisplayConfigGetDeviceInfo(&mut req.header) != 0 || req.width == 0 {
+            return None;
+        }
+        let v = req.targetMode.targetVideoSignalInfo.vSyncFreq;
+        let hz = if v.Denominator != 0 {
+            v.Numerator as f64 / v.Denominator as f64
+        } else {
+            0.0
+        };
+        Some(NativeMode {
+            width: req.width,
+            height: req.height,
+            refresh_hz: hz,
+        })
+    }
 }
 
 fn target_name(adapter: LUID, id: u32) -> Option<TargetName> {
@@ -240,6 +280,8 @@ fn target_name(adapter: LUID, id: u32) -> Option<TargetName> {
         Some(TargetName {
             monitor: wide_to_string(&req.monitorFriendlyDeviceName),
             tech: req.outputTechnology,
+            // flags bit 2 = edidIdsValid
+            edid_valid: req.flags.Anonymous.value & 0x4 != 0,
         })
     }
 }
@@ -326,6 +368,14 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
                     (w, h, x, y) = (s.width, s.height, s.position.x, s.position.y);
                 }
             }
+            let tidx = unsafe { p.targetInfo.Anonymous.modeInfoIdx } as usize;
+            let (mut sw, mut sh) = (w, h);
+            if let Some(m) = modes.get(tidx) {
+                if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
+                    let a = unsafe { m.Anonymous.targetMode.targetVideoSignalInfo.activeSize };
+                    (sw, sh) = (a.cx, a.cy);
+                }
+            }
             let rr = t.refreshRate;
             let hz = if rr.Denominator != 0 {
                 rr.Numerator as f64 / rr.Denominator as f64
@@ -341,6 +391,8 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
                     x,
                     y,
                     gdi_name: source_gdi_name(p.sourceInfo.adapterId, p.sourceInfo.id),
+                    signal_width: sw,
+                    signal_height: sh,
                 },
             );
             // An active target is by definition connected.
@@ -359,6 +411,12 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
             _ => rt.tech,
         };
         let kind = ConnectorKind::from_tech(tech);
+        let edid_ok = !rt.connected || info.as_ref().map(|i| i.edid_valid).unwrap_or(false);
+        let native = if rt.connected {
+            preferred_mode(rt.luid, key.target)
+        } else {
+            None
+        };
         let monitor = info
             .map(|i| i.monitor)
             .filter(|m| !m.is_empty() && rt.connected)
@@ -384,6 +442,8 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
             connected: rt.connected,
             monitor,
             active: active.get(&key).cloned(),
+            edid_ok,
+            native,
             color: if rt.connected {
                 color_info(rt.luid, key.target)
             } else {

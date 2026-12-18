@@ -15,7 +15,10 @@ fn main() {
                 p.kind, p.number, p.key.target, p.connected, p.monitor
             );
             if p.connected {
-                println!("     active={:?}\n     color={:?}", p.active, p.color);
+                println!(
+                    "     active={:?}\n     color={:?} edid_ok={} native={:?}",
+                    p.active, p.color, p.edid_ok, p.native
+                );
             }
         }
     }

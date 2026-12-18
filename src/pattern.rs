@@ -3,8 +3,14 @@
 //!
 //! Controls: left click / Space / → = next pattern, right click / ← = previous,
 //! Esc = close.
+//!
+//! In confirm mode (`PatternRequest::confirm`) the window instead asks "Can you
+//! see this?": click / Enter / Y = yes, Esc = the picture is wrong, and if
+//! nobody answers before the timeout the monitor probably shows "no signal".
 
 use std::sync::Once;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -16,12 +22,35 @@ const CLASS_NAME: PCWSTR = w!("GpuPortCheckPattern");
 const PATTERN_COUNT: u32 = 8;
 const MOTION_MODE: u32 = 7;
 const MOTION_TIMER: usize = 1;
+const CONFIRM_TIMER: usize = 2;
+
+/// Answer from a confirm-mode window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmResult {
+    /// The user saw the picture and confirmed it.
+    Yes,
+    /// The user saw a picture but it looked wrong.
+    Problem,
+    /// Nobody answered: most likely the monitor isn't showing anything.
+    Timeout,
+}
+
+struct Confirm {
+    tx: Sender<ConfirmResult>,
+    opened: Instant,
+    deadline: Instant,
+}
+
+/// Input arriving this soon after the prompt opens is ignored, so a key or click
+/// that was meant for another window can't answer it by accident.
+const CONFIRM_GRACE: Duration = Duration::from_millis(1200);
 
 struct State {
     mode: u32,
     frame: u32,
     title: Vec<u16>,
     subtitle: Vec<u16>,
+    confirm: Option<Confirm>,
 }
 
 pub struct PatternRequest {
@@ -33,6 +62,8 @@ pub struct PatternRequest {
     pub subtitle: String,
     /// Pattern to show first (0 = colour bars).
     pub start_mode: u32,
+    /// Ask the user to confirm the picture; the answer is sent here.
+    pub confirm: Option<(Sender<ConfirmResult>, Duration)>,
 }
 
 /// Opens a borderless, top-most window covering the given monitor rectangle.
@@ -84,11 +115,19 @@ unsafe fn run(req: PatternRequest) {
             frame: 0,
             title: wide(&req.title),
             subtitle: wide(&req.subtitle),
+            confirm: req.confirm.map(|(tx, t)| Confirm {
+                tx,
+                opened: Instant::now(),
+                deadline: Instant::now() + t,
+            }),
         });
+        let confirming = (*state).confirm.is_some();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        if req.start_mode % PATTERN_COUNT == MOTION_MODE {
+        if confirming {
+            SetTimer(Some(hwnd), CONFIRM_TIMER, 250, None);
+        } else if req.start_mode % PATTERN_COUNT == MOTION_MODE {
             SetTimer(Some(hwnd), MOTION_TIMER, 8, None);
         }
 
@@ -127,6 +166,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
+            WM_KEYDOWN if confirming(hwnd) => {
+                match wp.0 as u32 {
+                    0x1B | 0x4E => answer(hwnd, ConfirmResult::Problem), // Esc / N
+                    0x0D | 0x59 => answer(hwnd, ConfirmResult::Yes),     // Enter / Y
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN if confirming(hwnd) => {
+                answer(hwnd, ConfirmResult::Yes);
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN if confirming(hwnd) => LRESULT(0),
+            WM_TIMER if wp.0 == CONFIRM_TIMER => {
+                let expired = state(hwnd)
+                    .and_then(|s| s.confirm.as_ref())
+                    .is_some_and(|c| Instant::now() >= c.deadline);
+                if expired {
+                    answer(hwnd, ConfirmResult::Timeout);
+                } else {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 match wp.0 as u32 {
                     0x1B => {
@@ -154,6 +217,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), MOTION_TIMER);
+                let _ = KillTimer(Some(hwnd), CONFIRM_TIMER);
                 let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
                 if !p.is_null() {
                     drop(Box::from_raw(p));
@@ -163,6 +227,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+unsafe fn confirming(hwnd: HWND) -> bool {
+    unsafe { state(hwnd).is_some_and(|s| s.confirm.is_some()) }
+}
+
+/// Sends the confirm answer (once) and closes the window.
+unsafe fn answer(hwnd: HWND, r: ConfirmResult) {
+    unsafe {
+        let early = state(hwnd)
+            .and_then(|s| s.confirm.as_ref())
+            .is_some_and(|c| r != ConfirmResult::Timeout && c.opened.elapsed() < CONFIRM_GRACE);
+        if early {
+            return;
+        }
+        if let Some(c) = state(hwnd).and_then(|s| s.confirm.take()) {
+            let _ = c.tx.send(r);
+        }
+        let _ = DestroyWindow(hwnd);
     }
 }
 
@@ -270,11 +354,39 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
                 let ph = (h / 4).clamp(160, 260);
                 let (pl, pt) = ((w - pw) / 2, (bar_h - ph) / 2);
                 fill(hdc, pl, pt, pl + pw, pt + ph, rgb(14, 16, 22));
-                fill(hdc, pl, pt, pl + pw, pt + 6, rgb(118, 214, 120));
+                let accent = if s.confirm.is_some() {
+                    rgb(251, 191, 36)
+                } else {
+                    rgb(118, 214, 120)
+                };
+                fill(hdc, pl, pt, pl + pw, pt + 6, accent);
                 let unit = ph / 6;
+                let (title, subtitle, hint) = match &s.confirm {
+                    Some(c) => {
+                        let left = c
+                            .deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            + 1;
+                        (
+                            wide("Can you see this picture?"),
+                            s.title.clone(),
+                            wide(&format!(
+                                "Click or Enter = yes   ·   Esc = it looks wrong   ·   no answer in {left} s = no picture"
+                            )),
+                        )
+                    }
+                    None => (
+                        s.title.clone(),
+                        s.subtitle.clone(),
+                        wide(
+                            "Click or Space: next pattern   ·   Right click: back   ·   Esc: close",
+                        ),
+                    ),
+                };
                 text(
                     hdc,
-                    &s.title,
+                    &title,
                     RECT {
                         left: pl,
                         top: pt + unit / 2,
@@ -287,7 +399,7 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
                 );
                 text(
                     hdc,
-                    &s.subtitle,
+                    &subtitle,
                     RECT {
                         left: pl,
                         top: pt + unit * 3,
@@ -300,7 +412,7 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
                 );
                 text(
                     hdc,
-                    &wide("Click or Space: next pattern   ·   Right click: back   ·   Esc: close"),
+                    &hint,
                     RECT {
                         left: pl,
                         top: pt + unit * 4 + unit / 2,
