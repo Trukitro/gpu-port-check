@@ -69,6 +69,8 @@ struct Verified {
     monitor: String,
     mode: String,
     color: String,
+    /// The user saw a bad picture (artifacts, flicker, drop-outs) on this port.
+    problem: bool,
     at: String,
 }
 
@@ -181,6 +183,7 @@ impl App {
                                 mode: mode_text(m),
                                 color: color_text(p),
                                 at: now_hms(),
+                                problem: false,
                             },
                         );
                         events.push((
@@ -333,6 +336,30 @@ fn progress_ring(ui: &mut egui::Ui, done: u32, total: u32) {
     );
 }
 
+fn desktop_dir() -> std::path::PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
+            let s = p.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+            if !s.is_empty() {
+                return s.into();
+            }
+        }
+    }
+    std::env::var("USERPROFILE")
+        .map(|h| std::path::Path::new(&h).join("Desktop"))
+        .unwrap_or_else(|_| ".".into())
+}
+
+fn open_path(target: &str) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", target])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn();
+}
+
 fn open_display_settings() {
     use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("cmd")
@@ -441,6 +468,27 @@ impl App {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        Button::new(
+                            RichText::new("Save report")
+                                .color(Color32::from_rgb(10, 20, 12))
+                                .strong(),
+                        )
+                        .fill(ACCENT),
+                    )
+                    .on_hover_text("Save an HTML summary of this test to the Desktop")
+                    .clicked()
+                {
+                    if let Some(g) = self
+                        .gpus
+                        .iter()
+                        .find(|g| g.adapter == self.selected)
+                        .cloned()
+                    {
+                        self.save_report(&g);
+                    }
+                }
                 ui.checkbox(&mut self.sound, "Sound")
                     .on_hover_text("Play a chime when a new port is verified");
                 if ui
@@ -500,8 +548,18 @@ impl App {
     }
 
     fn summary(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
-        let kinds_verified: Vec<ConnectorKind> =
-            self.verified_for(gpu).iter().map(|(_, v)| v.kind).collect();
+        let kinds_verified: Vec<ConnectorKind> = self
+            .verified_for(gpu)
+            .iter()
+            .filter(|(_, v)| !v.problem)
+            .map(|(_, v)| v.kind)
+            .collect();
+        let problems: Vec<String> = self
+            .verified_for(gpu)
+            .iter()
+            .filter(|(_, v)| v.problem)
+            .map(|(_, v)| format!("Port {} ({})", letter(v.order), v.kind.label()))
+            .collect();
         let count = |k: ConnectorKind| kinds_verified.iter().filter(|v| **v == k).count() as u32;
         let total_expected: u32 = self.expected.values().sum();
         let done: u32 = self.expected.iter().map(|(k, n)| count(*k).min(*n)).sum();
@@ -555,7 +613,20 @@ impl App {
                 });
             });
 
-            if done >= total_expected && total_expected > 0 {
+            if !problems.is_empty() {
+                ui.add_space(6.0);
+                Frame::new().fill(RED.gamma_multiply(0.12)).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!(
+                            "Marked as faulty: {}. Try another cable and monitor before blaming the card.",
+                            problems.join(", ")
+                        ))
+                        .color(RED)
+                        .strong(),
+                    );
+                });
+            } else if done >= total_expected && total_expected > 0 {
                 ui.add_space(6.0);
                 Frame::new().fill(GREEN.gamma_multiply(0.12)).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -653,6 +724,7 @@ impl App {
                                         p.monitor.clone().unwrap_or_default()
                                     ),
                                     subtitle: format!("{}  —  if you can read this, the port works", mode_text(m)),
+                                    start_mode: 0,
                                 });
                             }
                         });
@@ -679,58 +751,177 @@ impl App {
         });
     }
 
-    fn verified_list(&self, ui: &mut egui::Ui, gpu: &Gpu) {
-        let verified = self.verified_for(gpu);
+    fn verified_list(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
+        let rows: Vec<(PortKey, usize, ConnectorKind, String, String, bool)> = self
+            .verified_for(gpu)
+            .iter()
+            .map(|(k, v)| {
+                let extra = if v.color.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {}", v.color)
+                };
+                (
+                    **k,
+                    v.order,
+                    v.kind,
+                    format!("{}  ·  {}{extra}", v.monitor, v.mode),
+                    v.at.clone(),
+                    v.problem,
+                )
+            })
+            .collect();
         section_title(
             ui,
             "Verified ports",
             "each port that has shown a picture during this test",
         );
+        let mut toggle: Option<PortKey> = None;
         card(PANEL).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if verified.is_empty() {
+            if rows.is_empty() {
                 ui.label(RichText::new("Nothing verified yet.").color(FAINT));
                 return;
             }
-            for (i, (key, v)) in verified.iter().enumerate() {
+            for (i, (key, order, kind, desc, at, problem)) in rows.iter().enumerate() {
                 if i > 0 {
                     ui.separator();
                 }
+                let tone = if *problem { RED } else { GREEN };
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 14.0, GREEN.gamma_multiply(0.16));
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        letter(v.order),
-                        FontId::proportional(14.0),
-                        GREEN,
-                    );
-                    ui.label(RichText::new(format!("Port {}", letter(v.order))).strong());
-                    pill(ui, v.kind.label(), kind_color(v.kind));
-                    let extra = if v.color.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  ·  {}", v.color)
-                    };
-                    ui.label(
-                        RichText::new(format!("{}  ·  {}{extra}", v.monitor, v.mode)).color(MUTED),
-                    );
+                    ui.painter().circle_filled(r.center(), 14.0, tone.gamma_multiply(0.16));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, letter(*order), FontId::proportional(14.0), tone);
+                    ui.label(RichText::new(format!("Port {}", letter(*order))).strong());
+                    pill(ui, kind.label(), kind_color(*kind));
+                    ui.label(RichText::new(desc).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let live = gpu.ports.iter().any(|p| p.key == **key && p.connected);
-                        ui.label(
-                            RichText::new(format!("verified {}", v.at))
-                                .size(12.0)
-                                .color(FAINT),
-                        );
-                        if live {
+                        let label = if *problem { "Clear problem" } else { "Mark problem" };
+                        if ui
+                            .add(Button::new(RichText::new(label).size(12.0)))
+                            .on_hover_text("Saw flicker, artifacts or drop-outs on this port? Mark it so the result shows it.")
+                            .clicked()
+                        {
+                            toggle = Some(*key);
+                        }
+                        ui.label(RichText::new(format!("verified {at}")).size(12.0).color(FAINT));
+                        if *problem {
+                            pill(ui, "problem", RED);
+                        } else if gpu.ports.iter().any(|p| p.key == *key && p.connected) {
                             pill(ui, "connected", GREEN);
                         }
                     });
                 });
             }
         });
+        if let Some(k) = toggle {
+            if let Some(v) = self.verified.get_mut(&k) {
+                v.problem = !v.problem;
+                let msg = if v.problem {
+                    "marked as faulty"
+                } else {
+                    "problem cleared"
+                };
+                let (o, kind) = (v.order, v.kind.label());
+                self.push_log(
+                    format!("Port {} ({kind}) {msg}", letter(o)),
+                    if msg == "problem cleared" { MUTED } else { RED },
+                );
+            }
+        }
+    }
+
+    /// Writes an HTML report of this test to the Desktop and opens it.
+    fn save_report(&mut self, gpu: &Gpu) {
+        let esc = |t: &str| {
+            t.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let verified = self.verified_for(gpu);
+        let problems = verified.iter().filter(|(_, v)| v.problem).count();
+        let ok_kind = |k: ConnectorKind| {
+            verified
+                .iter()
+                .filter(|(_, v)| v.kind == k && !v.problem)
+                .count() as u32
+        };
+        let total: u32 = self.expected.values().sum();
+        let done: u32 = self.expected.iter().map(|(k, n)| ok_kind(*k).min(*n)).sum();
+        let (verdict, vclass) = if problems > 0 {
+            (format!("{problems} port(s) marked as faulty"), "bad")
+        } else if done >= total && total > 0 {
+            ("All expected ports work".to_string(), "good")
+        } else {
+            (
+                format!("Incomplete: {done} of {total} ports verified"),
+                "warn",
+            )
+        };
+
+        let mut rows = String::new();
+        for (_, v) in &verified {
+            rows += &format!(
+                "<tr><td><b>Port {}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td></tr>\n",
+                letter(v.order),
+                v.kind.label(),
+                esc(&v.monitor),
+                esc(&v.mode),
+                esc(&v.color),
+                v.at,
+                if v.problem { "bad" } else { "good" },
+                if v.problem { "Problem" } else { "OK" }
+            );
+        }
+        if rows.is_empty() {
+            rows = "<tr><td colspan=7 class=muted>No port was verified.</td></tr>".into();
+        }
+        let expected: Vec<String> = self
+            .expected
+            .iter()
+            .map(|(k, n)| format!("{}: {} of {}", k.label(), ok_kind(*k).min(*n), n))
+            .collect();
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let stamp = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute
+        );
+        let html = format!(
+            r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Port Check report</title><style>
+body{{background:#0c0e12;color:#eaecf1;font:15px "Segoe UI",system-ui,sans-serif;margin:0;padding:40px}}
+.wrap{{max-width:900px;margin:auto}} h1{{margin:0 0 4px;font-size:26px}} .muted{{color:#8a92a3}}
+.card{{background:#15181f;border:1px solid #262b36;border-radius:14px;padding:20px 24px;margin:18px 0}}
+.verdict{{font-size:20px;font-weight:700}} .good{{color:#4ade80}} .warn{{color:#fbbf24}} .bad{{color:#f87171}}
+table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:9px 8px;border-bottom:1px solid #262b36}}
+th{{color:#8a92a3;font-weight:600;font-size:13px}}</style></head><body><div class="wrap">
+<h1>Port Check report</h1><div class="muted">{stamp} · Port Check v{ver}</div>
+<div class="card"><div class="verdict {vclass}">{verdict}</div>
+<p><b>{gpu}</b><br><span class="muted">Driver {drv} · {vram} · {outs} outputs reported by the driver</span></p>
+<p class="muted">{expected}</p></div>
+<div class="card"><table><tr><th>Port</th><th>Type</th><th>Monitor</th><th>Mode</th><th>Colour</th><th>Verified</th><th>Result</th></tr>
+{rows}</table></div>
+<p class="muted">A port is verified when Windows drives a picture through it. "Problem" means the tester saw a bad picture on that port.</p>
+</div></body></html>"#,
+            ver = env!("CARGO_PKG_VERSION"),
+            gpu = esc(&gpu.name),
+            drv = gpu.driver_label().unwrap_or_else(|| "unknown".into()),
+            vram = format!("{:.0} GB VRAM", gpu.vram_mb as f64 / 1024.0),
+            outs = gpu.ports.len(),
+            expected = expected.join(" · "),
+        );
+
+        let file = format!(
+            "PortCheck-report-{:04}{:02}{:02}-{:02}{:02}{:02}.html",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
+        let path = desktop_dir().join(file);
+        match std::fs::write(&path, html) {
+            Ok(()) => {
+                self.push_log(format!("Report saved to {}", path.display()), TEXT);
+                open_path(&path.to_string_lossy());
+            }
+            Err(e) => self.push_log(format!("Could not save report: {e}"), RED),
+        }
     }
 
     fn details(&self, ui: &mut egui::Ui, gpu: &Gpu) {

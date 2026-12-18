@@ -1,11 +1,11 @@
 [package]
 name = "gpu-port-check"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Check that every display output (DisplayPort / HDMI) on your graphics card works"
 
 [dependencies]
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Devices_Display",
@@ -15,6 +15,8 @@ windows = { version = "0.101.0", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
 ] }
 
 [profile.release]

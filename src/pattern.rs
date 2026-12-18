@@ -13,10 +13,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("GpuPortCheckPattern");
-const PATTERN_COUNT: u32 = 7;
+const PATTERN_COUNT: u32 = 8;
+const MOTION_MODE: u32 = 7;
+const MOTION_TIMER: usize = 1;
 
 struct State {
     mode: u32,
+    frame: u32,
     title: Vec<u16>,
     subtitle: Vec<u16>,
 }
@@ -28,6 +31,8 @@ pub struct PatternRequest {
     pub height: u32,
     pub title: String,
     pub subtitle: String,
+    /// Pattern to show first (0 = colour bars).
+    pub start_mode: u32,
 }
 
 /// Opens a borderless, top-most window covering the given monitor rectangle.
@@ -75,13 +80,17 @@ unsafe fn run(req: PatternRequest) {
         };
 
         let state = Box::new(State {
-            mode: 0,
+            mode: req.start_mode % PATTERN_COUNT,
+            frame: 0,
             title: wide(&req.title),
             subtitle: wide(&req.subtitle),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        if req.start_mode % PATTERN_COUNT == MOTION_MODE {
+            SetTimer(Some(hwnd), MOTION_TIMER, 8, None);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -105,7 +114,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 if let Some(s) = state(hwnd) {
-                    paint(hdc, rc, s);
+                    // Draw off-screen, then copy in one go: no flicker during the motion test.
+                    let mem = CreateCompatibleDC(Some(hdc));
+                    let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+                    let old = SelectObject(mem, bmp.into());
+                    paint(mem, rc, s);
+                    let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(mem);
                 }
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
@@ -120,6 +137,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if let Some(s) = state(hwnd) {
+                    s.frame = s.frame.wrapping_add(1);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 step(hwnd, 1);
                 LRESULT(0)
@@ -129,6 +153,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), MOTION_TIMER);
                 let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
                 if !p.is_null() {
                     drop(Box::from_raw(p));
@@ -145,6 +170,12 @@ unsafe fn step(hwnd: HWND, dir: i32) {
     unsafe {
         if let Some(s) = state(hwnd) {
             s.mode = (s.mode as i32 + dir).rem_euclid(PATTERN_COUNT as i32) as u32;
+            if s.mode == MOTION_MODE {
+                s.frame = 0;
+                SetTimer(Some(hwnd), MOTION_TIMER, 8, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), MOTION_TIMER);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
@@ -286,6 +317,29 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
             3 => fill(hdc, 0, 0, w, h, rgb(0, 255, 0)),
             4 => fill(hdc, 0, 0, w, h, rgb(0, 0, 255)),
             5 => fill(hdc, 0, 0, w, h, rgb(0, 0, 0)),
+            MOTION_MODE => {
+                // Moving bar: a weak port or cable shows flicker, sparkles or drop-outs.
+                fill(hdc, 0, 0, w, h, rgb(0, 0, 0));
+                let bar = (w / 16).max(40);
+                let speed = (w / 150).max(4);
+                let x = ((s.frame as i64 * speed as i64) % (w + bar) as i64) as i32 - bar;
+                fill(hdc, x, 0, x + bar, h, rgb(255, 255, 255));
+                let y = h / 2 + ((s.frame as f32 / 20.0).sin() * (h as f32 / 4.0)) as i32;
+                fill(hdc, 0, y - 6, w, y + 6, rgb(118, 214, 120));
+                text(
+                    hdc,
+                    &wide("Motion test — watch for flicker, sparkles or the picture dropping out"),
+                    RECT {
+                        left: 0,
+                        top: h - 90,
+                        right: w,
+                        bottom: h - 40,
+                    },
+                    22,
+                    400,
+                    rgb(150, 156, 170),
+                );
+            }
             _ => {
                 // Smooth horizontal gradient: banding shows colour-depth problems.
                 let slices = 256;
