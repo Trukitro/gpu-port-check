@@ -17,6 +17,8 @@ Nothing to install. Copy `dist\PortCheck.exe` (about 5.5 MB) to the PC and doubl
 4. Click **Test pattern** to fill that monitor with colour bars. Click or press Space to cycle through solid white, red, green, blue, black and a gradient (to spot dead pixels and banding). Press Esc to close.
 5. Move the cable to the next port and repeat. When the ring shows every port, the card's outputs are working.
 
+Each port card also shows the monitor's colour depth (8-bit / 10-bit) and whether HDR is on, and the GPU header shows the driver version. When a new port is verified the app plays a chime and flashes in the taskbar, so you can hear it from behind the PC. Turn it off with **Sound**.
+
 If a monitor shows **Detected · no picture**, Windows sees it but isn't using it. Click **Display settings** and pick *Extend these displays*.
 
 ## Build from source

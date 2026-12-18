@@ -1,11 +1,22 @@
+// Prints every GPU output the driver reports (dev/diagnostic helper).
 fn main() {
     for g in gpu_port_check::display::enumerate().unwrap() {
-        println!("{} vendor={:04x} vram={}MB", g.name, g.vendor, g.vram_mb);
+        println!(
+            "{} vendor={:04x} vram={}MB driver={:?} ({:?})",
+            g.name,
+            g.vendor,
+            g.vram_mb,
+            g.driver_version,
+            g.driver_label()
+        );
         for p in g.ports {
             println!(
-                "  {:?} #{} target={} connected={} monitor={:?} active={:?}",
-                p.kind, p.number, p.key.target, p.connected, p.monitor, p.active
+                "  {:?} #{} target={} connected={} monitor={:?}",
+                p.kind, p.number, p.key.target, p.connected, p.monitor
             );
+            if p.connected {
+                println!("     active={:?}\n     color={:?}", p.active, p.color);
+            }
         }
     }
 }

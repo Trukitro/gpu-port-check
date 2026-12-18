@@ -45,6 +45,15 @@ fn mode_text(m: &ActiveMode) -> String {
     )
 }
 
+/// e.g. "10-bit colour · HDR on" (empty when unknown).
+fn color_text(p: &Port) -> String {
+    match p.color {
+        Some(c) if c.hdr_enabled => format!("{}-bit colour  ·  HDR on", c.bits_per_channel),
+        Some(c) => format!("{}-bit colour", c.bits_per_channel),
+        None => String::new(),
+    }
+}
+
 fn now_hms() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
@@ -59,6 +68,7 @@ struct Verified {
     kind: ConnectorKind,
     monitor: String,
     mode: String,
+    color: String,
     at: String,
 }
 
@@ -79,6 +89,8 @@ struct App {
     seen: BTreeMap<PortKey, String>,
     log: Vec<LogLine>,
     first_poll: bool,
+    sound: bool,
+    alert_pending: bool,
 }
 
 impl App {
@@ -96,6 +108,8 @@ impl App {
             seen: BTreeMap::new(),
             log: Vec::new(),
             first_poll: true,
+            sound: true,
+            alert_pending: false,
         };
         app.poll();
         app
@@ -165,6 +179,7 @@ impl App {
                                 kind: p.kind,
                                 monitor: name.clone(),
                                 mode: mode_text(m),
+                                color: color_text(p),
                                 at: now_hms(),
                             },
                         );
@@ -177,6 +192,9 @@ impl App {
                             ),
                             GREEN,
                         ));
+                        if !self.first_poll {
+                            self.alert_pending = true;
+                        }
                     }
                 }
             }
@@ -330,6 +348,19 @@ impl eframe::App for App {
         if self.last_poll.elapsed() >= POLL_EVERY {
             self.poll();
         }
+        if std::mem::take(&mut self.alert_pending) {
+            // Handy when you're behind the PC swapping cables: a chime + taskbar flash.
+            if self.sound {
+                unsafe {
+                    let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
+                        windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK,
+                    );
+                }
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
         ctx.request_repaint_after(POLL_EVERY);
     }
 
@@ -410,6 +441,8 @@ impl App {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut self.sound, "Sound")
+                    .on_hover_text("Play a chime when a new port is verified");
                 if ui
                     .add(Button::new("Reset test"))
                     .on_hover_text("Clear the verified ports and start over")
@@ -482,7 +515,11 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new(&gpu.name).size(20.0).strong());
                     let vram = if gpu.vram_mb > 0 { format!("{:.0} GB VRAM  ·  ", gpu.vram_mb as f64 / 1024.0) } else { String::new() };
-                    ui.label(RichText::new(format!("{vram}{} outputs reported by the driver", gpu.ports.len())).size(12.5).color(MUTED));
+                    ui.label(RichText::new(format!(
+                        "{vram}{}{} outputs reported by the driver",
+                        gpu.driver_label().map(|d| format!("Driver {d}  ·  ")).unwrap_or_default(),
+                        gpu.ports.len()
+                    )).size(12.5).color(MUTED));
                     ui.add_space(8.0);
 
                     let kinds: Vec<ConnectorKind> = self.expected.keys().copied().collect();
@@ -592,6 +629,10 @@ impl App {
             match &p.active {
                 Some(m) if m.width > 0 => {
                     ui.label(RichText::new(format!("{}  ·  {}", mode_text(m), m.gdi_name.trim_start_matches(r"\\.\"))).size(12.5).color(MUTED));
+                    let ct = color_text(p);
+                    if !ct.is_empty() {
+                        ui.label(RichText::new(ct).size(12.5).color(MUTED));
+                    }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         pill(ui, "Signal OK", GREEN);
@@ -668,7 +709,14 @@ impl App {
                     );
                     ui.label(RichText::new(format!("Port {}", letter(v.order))).strong());
                     pill(ui, v.kind.label(), kind_color(v.kind));
-                    ui.label(RichText::new(format!("{}  ·  {}", v.monitor, v.mode)).color(MUTED));
+                    let extra = if v.color.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ·  {}", v.color)
+                    };
+                    ui.label(
+                        RichText::new(format!("{}  ·  {}{extra}", v.monitor, v.mode)).color(MUTED),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let live = gpu.ports.iter().any(|p| p.key == **key && p.connected);
                         ui.label(
@@ -745,7 +793,12 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Port Check — GPU display output tester")
             .with_inner_size([1020.0, 780.0])
-            .with_min_inner_size([760.0, 560.0]),
+            .with_min_inner_size([760.0, 560.0])
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            }),
         ..Default::default()
     };
     eframe::run_native(

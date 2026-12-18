@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+use windows::core::Interface;
 
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
 pub const VENDOR_AMD: u32 = 0x1002;
@@ -86,6 +87,15 @@ pub struct Port {
     pub connected: bool,
     pub monitor: Option<String>,
     pub active: Option<ActiveMode>,
+    /// Colour depth and HDR state of the link, when a monitor is connected.
+    pub color: Option<ColorInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorInfo {
+    pub bits_per_channel: u32,
+    pub hdr_supported: bool,
+    pub hdr_enabled: bool,
 }
 
 /// Stable identifier of a physical port: (adapter LUID, target id).
@@ -101,7 +111,27 @@ pub struct Gpu {
     pub name: String,
     pub vendor: u32,
     pub vram_mb: u64,
+    /// Driver version as Windows reports it (e.g. 32.0.16.2140).
+    pub driver_version: Option<String>,
     pub ports: Vec<Port>,
+}
+
+impl Gpu {
+    /// The version number the vendor uses publicly, e.g. NVIDIA "621.40".
+    pub fn driver_label(&self) -> Option<String> {
+        let v = self.driver_version.as_ref()?;
+        if self.vendor == VENDOR_NVIDIA {
+            let parts: Vec<&str> = v.split('.').collect();
+            if parts.len() == 4 {
+                let digits = format!("{}{:0>4}", parts[2], parts[3]);
+                if digits.len() >= 5 {
+                    let d = &digits[digits.len() - 5..];
+                    return Some(format!("{}.{}", &d[..3], &d[3..]));
+                }
+            }
+        }
+        Some(v.clone())
+    }
 }
 
 fn luid_key(l: LUID) -> (u32, i32) {
@@ -117,6 +147,7 @@ struct AdapterInfo {
     name: String,
     vendor: u32,
     vram_mb: u64,
+    driver: Option<String>,
 }
 
 fn dxgi_adapters() -> BTreeMap<(u32, i32), AdapterInfo> {
@@ -128,6 +159,19 @@ fn dxgi_adapters() -> BTreeMap<(u32, i32), AdapterInfo> {
         let mut i = 0;
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
+            let driver = adapter
+                .CheckInterfaceSupport(&IDXGIDevice::IID)
+                .ok()
+                .map(|v| {
+                    let v = v as u64;
+                    format!(
+                        "{}.{}.{}.{}",
+                        v >> 48,
+                        (v >> 32) & 0xFFFF,
+                        (v >> 16) & 0xFFFF,
+                        v & 0xFFFF
+                    )
+                });
             if let Ok(desc) = adapter.GetDesc1() {
                 out.insert(
                     luid_key(desc.AdapterLuid),
@@ -135,6 +179,7 @@ fn dxgi_adapters() -> BTreeMap<(u32, i32), AdapterInfo> {
                         name: wide_to_string(&desc.Description),
                         vendor: desc.VendorId,
                         vram_mb: (desc.DedicatedVideoMemory as u64) / (1024 * 1024),
+                        driver,
                     },
                 );
             }
@@ -210,6 +255,25 @@ fn source_gdi_name(adapter: LUID, id: u32) -> String {
             return String::new();
         }
         wide_to_string(&req.viewGdiDeviceName)
+    }
+}
+
+fn color_info(adapter: LUID, id: u32) -> Option<ColorInfo> {
+    unsafe {
+        let mut req = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        req.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        req.header.size = std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+        req.header.adapterId = adapter;
+        req.header.id = id;
+        if DisplayConfigGetDeviceInfo(&mut req.header) != 0 || req.bitsPerColorChannel == 0 {
+            return None;
+        }
+        let bits = req.Anonymous.value;
+        Some(ColorInfo {
+            bits_per_channel: req.bitsPerColorChannel,
+            hdr_supported: bits & 0x1 != 0,
+            hdr_enabled: bits & 0x2 != 0,
+        })
     }
 }
 
@@ -309,6 +373,7 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
                     .unwrap_or_else(|| "Display adapter".into()),
                 vendor: a.map(|a| a.vendor).unwrap_or(0),
                 vram_mb: a.map(|a| a.vram_mb).unwrap_or(0),
+                driver_version: a.and_then(|a| a.driver.clone()),
                 ports: Vec::new(),
             }
         });
@@ -319,6 +384,11 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
             connected: rt.connected,
             monitor,
             active: active.get(&key).cloned(),
+            color: if rt.connected {
+                color_info(rt.luid, key.target)
+            } else {
+                None
+            },
         });
     }
 
