@@ -49,3 +49,7 @@ src/display.rs   output detection
 src/pattern.rs   full-screen test pattern
 examples/        dev helpers (list outputs, pattern demo)
 ```
+
+## License
+
+[MIT](LICENSE)
