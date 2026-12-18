@@ -2,6 +2,8 @@
 
 A small Windows app that checks that every display output (DisplayPort / HDMI) on a graphics card works.
 
+![Port Check showing an RTX 3070 with a DisplayPort and an HDMI monitor verified](assets/screenshot.png)
+
 ## Install
 
 Nothing to install. Copy `dist\PortCheck.exe` (about 5.5 MB) to the PC and double-click it.
