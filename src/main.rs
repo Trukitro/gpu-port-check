@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod bracket;
 mod guide;
 mod nosignal;
 
@@ -19,6 +20,7 @@ use gpu_port_check::lang::{set_spanish, spanish, system_is_spanish, tr};
 use gpu_port_check::pattern::{self, ConfirmResult};
 use gpu_port_check::{profile, trf};
 
+use bracket::{Bracket, Occupant};
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use guide::{Next, Plugged, PortState, Tally};
 
@@ -233,9 +235,17 @@ struct LogLine {
 /// A port where nothing was detected although the same cable and monitor work elsewhere.
 /// Windows can't see such a port, so it has no `PortKey`.
 struct DeadPort {
+    id: u32,
     adapter: (u32, i32),
     kind: ConnectorKind,
     at: String,
+}
+
+/// A button pressed on a port.
+#[derive(Clone, Copy)]
+enum PortAction {
+    Check,
+    ToggleProblem,
 }
 
 fn dead_note() -> &'static str {
@@ -269,6 +279,13 @@ struct App {
     no_signal: Option<NoSignal>,
     /// The "start over?" dialog is open.
     ask_reset: bool,
+    /// Drawing of the back of each card.
+    brackets: BTreeMap<(u32, i32), Bracket>,
+    /// The port counts and order are being edited.
+    adjusting: bool,
+    /// Show the activity log and the raw driver outputs.
+    advanced: bool,
+    next_dead_id: u32,
 }
 
 impl App {
@@ -293,8 +310,13 @@ impl App {
             dead: Vec::new(),
             no_signal: None,
             ask_reset: false,
+            brackets: BTreeMap::new(),
+            adjusting: false,
+            advanced: false,
+            next_dead_id: 0,
         };
         app.poll();
+        app.sync_brackets();
         app
     }
 
@@ -308,6 +330,35 @@ impl App {
             },
         );
         self.log.truncate(60);
+    }
+
+    /// Gives every tested port a place in its card's drawing.
+    fn sync_brackets(&mut self) {
+        for g in &self.gpus {
+            let Some(layout) = self.layouts.get(&g.adapter) else {
+                continue;
+            };
+            let mut live: Vec<(&PortKey, &Verified)> = self
+                .verified
+                .iter()
+                .filter(|(k, _)| k.adapter == g.adapter)
+                .collect();
+            live.sort_by_key(|(_, v)| v.order);
+            let mut tested: Vec<(Occupant, ConnectorKind)> = live
+                .into_iter()
+                .map(|(k, v)| (Occupant::Live(*k), v.kind))
+                .collect();
+            tested.extend(
+                self.dead
+                    .iter()
+                    .filter(|d| d.adapter == g.adapter)
+                    .map(|d| (Occupant::Dead(d.id), d.kind)),
+            );
+            self.brackets
+                .entry(g.adapter)
+                .or_default()
+                .sync(layout, &tested);
+        }
     }
 
     fn visible_gpus(&self) -> Vec<&Gpu> {
@@ -648,13 +699,44 @@ fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-fn dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
-    let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-    if filled {
-        ui.painter().circle_filled(r.center(), 5.0, color);
+/// Outline of a connector, roughly as it looks on the card.
+fn socket(p: &egui::Painter, kind: ConnectorKind, c: egui::Pos2, color: Color32, used: bool) {
+    let fill = if used {
+        color.gamma_multiply(0.22)
     } else {
-        ui.painter()
-            .circle_stroke(r.center(), 4.5, Stroke::new(1.5, FAINT));
+        Color32::from_rgb(18, 20, 27)
+    };
+    let stroke = Stroke::new(2.0, color);
+    let poly = |pts: &[(f32, f32)]| {
+        let pts = pts.iter().map(|(x, y)| c + vec2(*x, *y)).collect();
+        p.add(Shape::convex_polygon(pts, fill, stroke));
+    };
+    match kind {
+        // One corner cut off.
+        ConnectorKind::DisplayPort => poly(&[
+            (-26.0, -11.0),
+            (26.0, -11.0),
+            (26.0, 11.0),
+            (-17.0, 11.0),
+            (-26.0, 2.0),
+        ]),
+        ConnectorKind::Hdmi => poly(&[
+            (-24.0, -10.0),
+            (24.0, -10.0),
+            (24.0, 3.0),
+            (16.0, 11.0),
+            (-16.0, 11.0),
+            (-24.0, 3.0),
+        ]),
+        ConnectorKind::Vga => poly(&[(-25.0, -12.0), (25.0, -12.0), (20.0, 12.0), (-20.0, 12.0)]),
+        ConnectorKind::UsbC => {
+            let r = egui::Rect::from_center_size(c, vec2(40.0, 18.0));
+            p.rect(r, 9.0, fill, stroke, egui::StrokeKind::Middle);
+        }
+        _ => {
+            let r = egui::Rect::from_center_size(c, vec2(68.0, 24.0));
+            p.rect(r, 4.0, fill, stroke, egui::StrokeKind::Middle);
+        }
     }
 }
 
@@ -783,6 +865,7 @@ impl eframe::App for App {
             self.poll();
         }
         self.check_confirms();
+        self.sync_brackets();
         // Switching to another GPU cancels the check.
         self.no_signal.take_if(|c| c.adapter != self.selected);
         let current = self.seen_on(self.selected);
@@ -829,6 +912,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         fit_to_window(ui.ctx());
+        self.sync_brackets();
         ui.painter().rect_filled(ui.max_rect(), 0.0, BG);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -856,9 +940,7 @@ impl eframe::App for App {
                         match gpu {
                             Some(gpu) => {
                                 self.summary(ui, &gpu);
-                                self.connected_now(ui, &gpu);
-                                self.nothing_shows_up(ui, &gpu);
-                                self.verified_list(ui, &gpu);
+                                self.ports(ui, &gpu);
                                 self.details(ui, &gpu);
                             }
                             None => {
@@ -987,6 +1069,14 @@ impl App {
             "Al detectar un puerto nuevo, pregunta en ese monitor si se ve la imagen. \
              Sin respuesta en 20 segundos = no hay imagen.",
         ));
+        ui.checkbox(
+            &mut self.advanced,
+            tr("Advanced details", "Detalles avanzados"),
+        )
+        .on_hover_text(tr(
+            "Show the activity log and every output the driver reports",
+            "Muestra el registro de actividad y todas las salidas que indica el driver",
+        ));
         if self.gpus.iter().any(|g| g.vendor != VENDOR_NVIDIA)
             && self.gpus.iter().any(|g| g.vendor == VENDOR_NVIDIA)
             && ui
@@ -1092,13 +1182,21 @@ impl App {
     }
 
     fn tally_for(&self, gpu: &Gpu) -> Vec<Tally> {
-        let tested: Vec<(ConnectorKind, PortState)> = self
-            .verified_for(gpu)
+        let Some(b) = self.brackets.get(&gpu.adapter) else {
+            return Vec::new();
+        };
+        let slots: Vec<_> = b
+            .slots
             .iter()
-            .map(|(_, v)| (v.kind, v.state))
+            .map(|s| {
+                let state = s.occupant.and_then(|o| match o {
+                    Occupant::Live(k) => self.verified.get(&k).map(|v| v.state),
+                    Occupant::Dead(_) => Some(PortState::NoPicture),
+                });
+                (s.kind, state)
+            })
             .collect();
-        let dead: Vec<ConnectorKind> = self.dead_for(gpu).iter().map(|d| d.kind).collect();
-        guide::tally(&self.layout(gpu), &tested, &dead)
+        guide::tally(&slots)
     }
 
     fn bad_count(&self, gpu: &Gpu) -> u32 {
@@ -1127,16 +1225,11 @@ impl App {
     fn summary(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
         let tallies = self.tally_for(gpu);
         let total: u32 = tallies.iter().map(|t| t.expected).sum();
-        let confirmed: u32 = tallies.iter().map(|t| t.confirmed.min(t.expected)).sum();
-        let unconfirmed: u32 = tallies
-            .iter()
-            .map(|t| t.unconfirmed.min(t.expected.saturating_sub(t.confirmed)))
-            .sum();
-        let extra = self
-            .verified_for(gpu)
-            .iter()
-            .filter(|(_, v)| v.state.has_signal() && !tallies.iter().any(|t| t.kind == v.kind))
-            .count();
+        let confirmed: u32 = tallies.iter().map(|t| t.confirmed).sum();
+        let unconfirmed: u32 = tallies.iter().map(|t| t.unconfirmed).sum();
+        let extra = self.unplaced(gpu);
+        let next = self.next_for(gpu, &tallies);
+        self.point_at_next(gpu, next);
 
         card(PANEL).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1145,162 +1238,407 @@ impl App {
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&gpu.name).size(20.0).strong());
-                    let mut facts = Vec::new();
-                    if gpu.vram_mb > 0 {
-                        facts.push(format!("{:.0} GB VRAM", gpu.vram_mb as f64 / 1024.0));
-                    }
-                    if let Some(d) = gpu.driver_label() {
-                        facts.push(format!("Driver {d}"));
-                    }
-                    ui.label(RichText::new(facts.join("  ·  ")).size(SMALL).color(MUTED));
-                    ui.add_space(6.0);
-                    for t in &tallies {
-                        self.tally_row(ui, gpu, t);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new(&gpu.name).size(20.0).strong());
+                            let mut facts = Vec::new();
+                            if gpu.vram_mb > 0 {
+                                facts.push(format!("{:.0} GB VRAM", gpu.vram_mb as f64 / 1024.0));
+                            }
+                            if let Some(d) = gpu.driver_label() {
+                                facts.push(format!("Driver {d}"));
+                            }
+                            ui.label(RichText::new(facts.join("  ·  ")).size(SMALL).color(MUTED));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let text = if self.adjusting {
+                                tr("Done", "Listo")
+                            } else {
+                                tr("Adjust ports", "Ajustar puertos")
+                            };
+                            if ui
+                                .button(text)
+                                .on_hover_text(tr(
+                                    "Change how many ports the card has and their order",
+                                    "Cambia cuántos puertos tiene la tarjeta y su orden",
+                                ))
+                                .clicked()
+                            {
+                                self.adjusting = !self.adjusting;
+                            }
+                        });
+                    });
+                    self.bracket_view(ui, gpu);
+                    if self.adjusting {
+                        self.adjust_ports(ui, gpu);
                     }
                     if extra > 0 {
                         ui.label(
                             RichText::new(trf!(
-                                "+ {extra} tested through another type of connector or an adapter",
-                                "+ {extra} probado(s) con otro tipo de conector o un adaptador"
+                                "+ {extra} tested port(s) that don't match the drawing. Using an adapter? Click the port first, then plug in.",
+                                "+ {extra} puerto(s) probados que no encajan en el dibujo. ¿Usas un adaptador? Haz clic en el puerto antes de conectar."
                             ))
                             .size(SMALL)
                             .color(MUTED),
                         );
                     }
-                    self.layout_hint(ui, gpu);
                 });
             });
 
             self.result_banner(ui, gpu);
             // The guided check has its own steps: show one thing to do at a time.
             if self.no_signal.is_none() {
-                self.next_step_panel(ui, gpu, &tallies);
+                self.next_step_panel(ui, gpu, next);
             }
         });
     }
 
-    fn tally_row(&mut self, ui: &mut egui::Ui, gpu: &Gpu, t: &Tally) {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(96.0, 24.0), Sense::hover());
-            ui.painter().text(
-                r.left_center(),
-                Align2::LEFT_CENTER,
-                t.kind.label(),
-                FontId::proportional(14.0),
-                kind_color(t.kind),
-            );
-            let filled = t.confirmed + t.unconfirmed + t.bad;
-            for i in 0..t.expected.max(filled) {
-                let color = if i < t.confirmed {
-                    GREEN
-                } else if i < t.confirmed + t.unconfirmed {
-                    AMBER
-                } else if i < filled {
-                    RED
-                } else {
-                    FAINT
-                };
-                dot(ui, color, i < filled);
-            }
-            let (n, c) = (t.expected, t.confirmed);
-            let status = if n > 0 && c >= n {
-                RichText::new(tr("all confirmed", "todos confirmados")).color(GREEN)
-            } else {
-                RichText::new(trf!("{c} of {n} confirmed", "{c} de {n} confirmados")).color(MUTED)
-            };
-            ui.label(status.size(SMALL));
-            if t.unconfirmed > 0 {
-                let u = t.unconfirmed;
-                ui.label(
-                    RichText::new(trf!("{u} to confirm", "{u} por confirmar"))
-                        .size(SMALL)
-                        .color(AMBER),
-                );
-            }
-            if t.bad > 0 {
-                let b = t.bad;
-                ui.label(
-                    RichText::new(trf!("{b} not working", "{b} con fallo"))
-                        .size(SMALL)
-                        .color(RED),
-                );
-            }
-            ui.add_space(6.0);
-            let Some(layout) = self.layouts.get_mut(&gpu.adapter) else {
-                return;
-            };
-            let small = |t: &str| Button::new(t.to_owned()).min_size(vec2(26.0, 22.0));
-            if ui
-                .add(small("−"))
-                .on_hover_text(tr(
-                    "The card has fewer ports of this type",
-                    "La tarjeta tiene menos puertos de este tipo",
-                ))
-                .clicked()
-            {
-                if t.expected > 1 {
-                    layout.insert(t.kind, t.expected - 1);
-                } else {
-                    layout.remove(&t.kind);
-                }
-            }
-            if ui
-                .add(small("+"))
-                .on_hover_text(tr(
-                    "The card has more ports of this type",
-                    "La tarjeta tiene más puertos de este tipo",
-                ))
-                .clicked()
-                && t.expected < 8
-            {
-                layout.insert(t.kind, t.expected + 1);
-            }
-        });
+    /// Tested ports that have no socket in the drawing.
+    fn unplaced(&self, gpu: &Gpu) -> usize {
+        let Some(b) = self.brackets.get(&gpu.adapter) else {
+            return 0;
+        };
+        self.verified_for(gpu)
+            .iter()
+            .filter(|(k, _)| b.position(Occupant::Live(**k)).is_none())
+            .count()
     }
 
-    /// Where the port counts come from, and a way to add types of port.
-    fn layout_hint(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
-        let known = profile::layout_for(gpu.vendor, &gpu.name).known;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if known {
-                    tr(
-                        "Usual ports for this model. Brands differ: match them to your card.",
-                        "Puertos habituales de este modelo. Varían por marca: ajústalos a tu tarjeta.",
-                    )
-                } else {
-                    tr(
-                        "Unknown model: set the ports to match the back of your card.",
-                        "Modelo desconocido: ajusta los puertos a los que ves en tu tarjeta.",
-                    )
-                })
-                .size(SMALL)
-                .color(FAINT),
-            );
-            let Some(layout) = self.layouts.get_mut(&gpu.adapter) else {
-                return;
-            };
-            let missing: Vec<ConnectorKind> = [
-                ConnectorKind::DisplayPort,
-                ConnectorKind::Hdmi,
-                ConnectorKind::Dvi,
-                ConnectorKind::UsbC,
-                ConnectorKind::Vga,
-            ]
-            .into_iter()
-            .filter(|k| !layout.contains_key(k))
+    fn next_for(&self, gpu: &Gpu, tallies: &[Tally]) -> Next {
+        let plugged: Vec<Plugged> = gpu
+            .ports
+            .iter()
+            .filter(|p| p.connected)
+            .map(|p| Plugged {
+                key: p.key,
+                active: p.active.as_ref().is_some_and(|m| m.width > 0),
+                state: self.verified.get(&p.key).map(|v| v.state),
+            })
             .collect();
-            if !missing.is_empty() {
-                ui.menu_button(RichText::new(tr("Add type", "Añadir tipo")).size(SMALL), |ui| {
-                    for k in missing {
-                        if ui.button(k.label()).clicked() {
-                            layout.insert(k, 1);
+        let other = !self.on_other_cards(gpu).is_empty();
+        let next = guide::next_step(&plugged, tallies, self.bad_count(gpu), other);
+        // The user clicked another socket: go on with that one.
+        let target = self
+            .brackets
+            .get(&gpu.adapter)
+            .and_then(|b| b.target.map(|i| b.slots[i].kind));
+        match (next, target) {
+            (Next::Plug { .. }, Some(kind)) => Next::Plug {
+                kind,
+                left: tallies
+                    .iter()
+                    .find(|t| t.kind == kind)
+                    .map_or(1, Tally::left),
+            },
+            _ => next,
+        }
+    }
+
+    /// Highlights in the drawing the socket the next step talks about.
+    fn point_at_next(&mut self, gpu: &Gpu, next: Next) {
+        let Some(b) = self.brackets.get_mut(&gpu.adapter) else {
+            return;
+        };
+        b.suggested = match next {
+            Next::Plug { kind, .. } => b.target.or_else(|| {
+                b.suggest(kind, |o| match o {
+                    Occupant::Live(k) => {
+                        !self.seen.contains_key(&k)
+                            && self
+                                .verified
+                                .get(&k)
+                                .is_some_and(|v| v.state == PortState::Unconfirmed)
+                    }
+                    Occupant::Dead(_) => false,
+                })
+            }),
+            _ => None,
+        };
+    }
+
+    /// Letter and result of what was tested on a socket.
+    fn occupant_info(&self, o: Occupant) -> (String, &'static str, Color32) {
+        match o {
+            Occupant::Live(k) => self.verified.get(&k).map_or_else(
+                || (String::new(), "", FAINT),
+                |v| {
+                    let short = match v.state {
+                        PortState::Unconfirmed => tr("to confirm", "por confirmar"),
+                        PortState::Waiting => tr("waiting", "esperando"),
+                        PortState::Confirmed => tr("confirmed", "confirmado"),
+                        PortState::NoPicture => tr("no picture", "sin imagen"),
+                        PortState::Problem => tr("problem", "con problema"),
+                    };
+                    (letter(v.order), short, state_color(v.state))
+                },
+            ),
+            Occupant::Dead(_) => ("!".into(), tr("dead", "muerto"), RED),
+        }
+    }
+
+    /// Drawing of the back of the card. Click a socket to say "I'm using this one", or
+    /// click a tested one and then its real place.
+    fn bracket_view(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
+        let Some(b) = self.brackets.get(&gpu.adapter) else {
+            return;
+        };
+        let n = b.slots.len();
+        if n == 0 {
+            return;
+        }
+        let cell = (ui.available_width() / n as f32).min(112.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(cell * n as f32, 98.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, 10.0, Color32::from_rgb(34, 39, 50));
+        ui.painter().rect_stroke(
+            rect,
+            10.0,
+            Stroke::new(1.0, Color32::from_rgb(60, 67, 82)),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut clicked = None;
+        for (i, slot) in b.slots.iter().enumerate() {
+            let area = egui::Rect::from_min_size(
+                rect.min + vec2(cell * i as f32, 0.0),
+                vec2(cell, rect.height()),
+            )
+            .shrink(4.0);
+            let (text, state, color) = match slot.occupant {
+                Some(o) => self.occupant_info(o),
+                None => (String::new(), tr("not tested", "sin probar"), FAINT),
+            };
+            let (num, kind) = (i + 1, slot.kind.label());
+            let response = ui.interact(area, egui::Id::unique(("slot", i)), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    trf!(
+                        "Port {num}, {kind}, {state}",
+                        "Puerto {num}, {kind}, {state}"
+                    ),
+                )
+            });
+            let next = b.target.or(b.suggested) == Some(i);
+            let p = ui.painter();
+            let outline = if b.moving == Some(i) {
+                Some(TEXT)
+            } else if next {
+                Some(ACCENT)
+            } else if response.hovered() || response.has_focus() {
+                Some(FAINT)
+            } else {
+                None
+            };
+            if let Some(c) = outline {
+                p.rect_filled(area, 8.0, c.gamma_multiply(0.10));
+                p.rect_stroke(area, 8.0, Stroke::new(1.5, c), egui::StrokeKind::Inside);
+            }
+            let center = egui::pos2(area.center().x, area.top() + 24.0);
+            socket(p, slot.kind, center, color, slot.occupant.is_some());
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(15.0),
+                color,
+            );
+            let line = |dy: f32, t: String, c: Color32| {
+                p.text(
+                    egui::pos2(area.center().x, area.top() + dy),
+                    Align2::CENTER_CENTER,
+                    t,
+                    FontId::proportional(SMALL),
+                    c,
+                );
+            };
+            line(
+                55.0,
+                format!("{num} · {}", slot.kind.short()),
+                kind_color(slot.kind),
+            );
+            let caption = if next {
+                tr("use this one", "usa este")
+            } else {
+                state
+            };
+            line(74.0, caption.to_string(), if next { ACCENT } else { color });
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                clicked = Some(i);
+            }
+        }
+
+        // One line of help for what can be done now.
+        let name = |i: usize| match b.slots[i].occupant {
+            Some(Occupant::Live(k)) => self.verified.get(&k).map(|v| letter(v.order)),
+            _ => None,
+        };
+        let guess = b.slots.iter().position(|s| s.occupant.is_some() && !s.sure);
+        let (help, color) = if let Some(i) = b.moving {
+            (
+                match name(i) {
+                    Some(l) => trf!(
+                        "Where is Port {l} on the card? Click its real place, or the same one if it's right.",
+                        "¿Dónde está el Puerto {l} en la tarjeta? Haz clic en su lugar real, o en el mismo si está bien."
+                    ),
+                    None => tr(
+                        "Where is the dead port on the card? Click its real place, or the same one if it's right.",
+                        "¿Dónde está el puerto muerto en la tarjeta? Haz clic en su lugar real, o en el mismo si está bien.",
+                    )
+                    .to_string(),
+                },
+                TEXT,
+            )
+        } else if let Some(l) = guess.and_then(name) {
+            (
+                trf!(
+                    "Windows can't tell where Port {l} is, so its place is a guess. Click it to correct it.",
+                    "Windows no sabe dónde está el Puerto {l}, así que su lugar es una suposición. Haz clic en él para corregirlo."
+                ),
+                MUTED,
+            )
+        } else {
+            (
+                tr(
+                    "Using another port? Click it before you plug in.",
+                    "¿Vas a usar otro puerto? Haz clic en él antes de conectar.",
+                )
+                .to_string(),
+                FAINT,
+            )
+        };
+        ui.label(RichText::new(help).size(SMALL).color(color));
+
+        if let (Some(i), Some(b)) = (clicked, self.brackets.get_mut(&gpu.adapter)) {
+            b.click(i);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Port counts and their order on the card.
+    fn adjust_ports(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
+        let known = profile::layout_for(gpu.vendor, &gpu.name).known;
+        let (Some(layout), Some(b)) = (
+            self.layouts.get_mut(&gpu.adapter),
+            self.brackets.get_mut(&gpu.adapter),
+        ) else {
+            return;
+        };
+        Frame::new()
+            .fill(PANEL_2)
+            .corner_radius(10)
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if known {
+                        tr(
+                            "These are the usual ports for this model. Brands differ: match them to your card.",
+                            "Estos son los puertos habituales de este modelo. Varían por marca: ajústalos a tu tarjeta.",
+                        )
+                    } else {
+                        tr(
+                            "Unknown model: set the ports to match the back of your card.",
+                            "Modelo desconocido: ajusta los puertos a los que ves en tu tarjeta.",
+                        )
+                    })
+                    .size(SMALL)
+                    .color(MUTED),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let small = |t: &str| Button::new(t.to_owned()).min_size(vec2(26.0, 22.0));
+                    let kinds: Vec<(ConnectorKind, u32)> =
+                        layout.iter().map(|(k, n)| (*k, *n)).collect();
+                    for (kind, n) in kinds {
+                        ui.label(RichText::new(kind.label()).color(kind_color(kind)));
+                        if ui
+                            .add(small("−"))
+                            .on_hover_text(tr(
+                                "The card has fewer ports of this type",
+                                "La tarjeta tiene menos puertos de este tipo",
+                            ))
+                            .clicked()
+                        {
+                            if n > 1 {
+                                layout.insert(kind, n - 1);
+                            } else {
+                                layout.remove(&kind);
+                            }
+                        }
+                        ui.label(RichText::new(n.to_string()).strong());
+                        if ui
+                            .add(small("+"))
+                            .on_hover_text(tr(
+                                "The card has more ports of this type",
+                                "La tarjeta tiene más puertos de este tipo",
+                            ))
+                            .clicked()
+                            && n < 4
+                        {
+                            layout.insert(kind, n + 1);
+                        }
+                        ui.add_space(12.0);
+                    }
+                    let missing: Vec<ConnectorKind> = [
+                        ConnectorKind::DisplayPort,
+                        ConnectorKind::Hdmi,
+                        ConnectorKind::Dvi,
+                        ConnectorKind::UsbC,
+                        ConnectorKind::Vga,
+                    ]
+                    .into_iter()
+                    .filter(|k| !layout.contains_key(k))
+                    .collect();
+                    if !missing.is_empty() {
+                        ui.menu_button(tr("Add type", "Añadir tipo"), |ui| {
+                            for k in missing {
+                                if ui.button(k.label()).clicked() {
+                                    layout.insert(k, 1);
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("Order on the card:", "Orden en la tarjeta:"))
+                            .size(SMALL)
+                            .color(MUTED),
+                    );
+                    if ui
+                        .button(tr("Flip", "Invertir"))
+                        .on_hover_text(tr(
+                            "The card is mounted the other way round",
+                            "La tarjeta está montada al revés",
+                        ))
+                        .clicked()
+                    {
+                        b.flip();
+                    }
+                    let selected = b.selected().is_some();
+                    let hint = tr(
+                        "Click a port in the drawing first",
+                        "Primero haz clic en un puerto del dibujo",
+                    );
+                    for (text, right) in [
+                        (tr("Move left", "Mover a la izquierda"), false),
+                        (tr("Move right", "Mover a la derecha"), true),
+                    ] {
+                        if ui
+                            .add_enabled(selected, Button::new(text))
+                            .on_disabled_hover_text(hint)
+                            .clicked()
+                        {
+                            b.shift(right);
                         }
                     }
                 });
-            }
-        });
+            });
     }
 
     /// Failed ports, and monitors that aren't on this card.
@@ -1357,19 +1695,8 @@ impl App {
     }
 
     /// The one thing to do now, with the only highlighted button on the screen.
-    fn next_step_panel(&mut self, ui: &mut egui::Ui, gpu: &Gpu, tallies: &[Tally]) {
-        let plugged: Vec<Plugged> = gpu
-            .ports
-            .iter()
-            .filter(|p| p.connected)
-            .map(|p| Plugged {
-                key: p.key,
-                active: p.active.as_ref().is_some_and(|m| m.width > 0),
-                state: self.verified.get(&p.key).map(|v| v.state),
-            })
-            .collect();
+    fn next_step_panel(&mut self, ui: &mut egui::Ui, gpu: &Gpu, next: Next) {
         let others = self.on_other_cards(gpu);
-        let next = guide::next_step(&plugged, tallies, self.bad_count(gpu), !others.is_empty());
         let port = |k: PortKey| gpu.ports.iter().find(|p| p.key == k);
         let monitor = |k: PortKey| port(k).and_then(|p| p.monitor.clone()).unwrap_or_default();
         let name = |k: PortKey| self.verified.get(&k).map(|v| v.name()).unwrap_or_default();
@@ -1432,29 +1759,33 @@ impl App {
             }
             Next::Plug { kind, left } => {
                 let k = kind.label();
-                (
-                    ACCENT,
-                    if plugged.is_empty() {
-                        trf!("Plug a monitor into a {k} port", "Conecta un monitor a un puerto {k}")
-                    } else {
-                        trf!(
-                            "Move a monitor to a {k} port you haven't tested",
-                            "Pasa un monitor a un puerto {k} que no hayas probado"
-                        )
-                    },
-                    if left == 1 {
-                        trf!(
-                            "1 {k} port left. The app notices the monitor by itself.",
-                            "Queda 1 puerto {k}. La app detecta el monitor sola."
-                        )
-                    } else {
-                        trf!(
-                            "{left} {k} ports left. The app notices the monitor by itself.",
-                            "Quedan {left} puertos {k}. La app detecta el monitor sola."
-                        )
-                    },
-                    None,
-                )
+                let slot = self
+                    .brackets
+                    .get(&gpu.adapter)
+                    .and_then(|b| b.suggested)
+                    .map(|i| i + 1);
+                let title = match slot {
+                    Some(n) => trf!(
+                        "Plug a monitor into port {n} ({k})",
+                        "Conecta un monitor al puerto {n} ({k})"
+                    ),
+                    None => trf!(
+                        "Plug a monitor into a {k} port",
+                        "Conecta un monitor a un puerto {k}"
+                    ),
+                };
+                let body = if left == 1 {
+                    trf!(
+                        "It's highlighted in the drawing. 1 {k} port left; the app notices the monitor by itself.",
+                        "Está marcado en el dibujo. Queda 1 puerto {k}; la app detecta el monitor sola."
+                    )
+                } else {
+                    trf!(
+                        "It's highlighted in the drawing. {left} {k} ports left; the app notices the monitor by itself.",
+                        "Está marcado en el dibujo. Quedan {left} puertos {k}; la app detecta el monitor sola."
+                    )
+                };
+                (ACCENT, title, body, None)
             }
             Next::Done { bad: 0 } => (
                 GREEN,
@@ -1483,8 +1814,8 @@ impl App {
                 ACCENT,
                 tr("Add the card's ports", "Añade los puertos de la tarjeta").to_string(),
                 tr(
-                    "Use \"Add type\" above to add the ports you see on the back of the card.",
-                    "Usa «Añadir tipo», arriba, para añadir los puertos que ves en la tarjeta.",
+                    "Click \"Adjust ports\" above to add the ports you see on the back of the card.",
+                    "Haz clic en «Ajustar puertos», arriba, para añadir los puertos que ves en la tarjeta.",
                 )
                 .to_string(),
                 None,
@@ -1536,13 +1867,15 @@ impl App {
         }
     }
 
-    fn connected_now(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
+    /// Every port once: the ones with a monitor as cards, the rest as a short list.
+    fn ports(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
         let connected: Vec<&Port> = gpu.ports.iter().filter(|p| p.connected).collect();
         section_title(
             ui,
             tr("Connected now", "Conectados ahora"),
             tr("updates every second", "se actualiza cada segundo"),
         );
+        let mut action: Option<(PortKey, PortAction)> = None;
         if connected.is_empty() {
             card(PANEL).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1558,7 +1891,7 @@ impl App {
                     );
                     ui.label(
                         RichText::new(tr(
-                            "Plug a monitor into any port. It will appear here automatically.",
+                            "Plug a monitor into any port. It will appear here by itself.",
                             "Conecta un monitor a cualquier puerto. Aparecerá aquí solo.",
                         ))
                         .size(SMALL)
@@ -1567,11 +1900,9 @@ impl App {
                     ui.add_space(10.0);
                 });
             });
-            return;
         }
-        let mut recheck: Option<Port> = None;
         // As many equal columns as fit, stretched to fill the full width.
-        const MIN_CARD: f32 = 380.0;
+        const MIN_CARD: f32 = 420.0;
         let gap = ui.spacing().item_spacing.x;
         let avail = ui.available_width();
         let fit = ((avail + gap) / (MIN_CARD + gap)).floor().max(1.0) as usize;
@@ -1580,134 +1911,305 @@ impl App {
         for row in connected.chunks(cols) {
             ui.horizontal_top(|ui| {
                 for p in row {
-                    if self.port_card(ui, p, card_width) {
-                        recheck = Some((*p).clone());
+                    if let Some(a) = self.port_card(ui, gpu, p, card_width) {
+                        action = Some((p.key, a));
                     }
                 }
             });
         }
-        if let Some(p) = recheck {
-            self.start_confirm(&p);
+        self.nothing_shows_up(ui, gpu);
+        if let Some(a) = self.earlier(ui, gpu) {
+            action = Some(a);
+        }
+
+        match action {
+            Some((k, PortAction::Check)) => {
+                if let Some(p) = gpu.ports.iter().find(|p| p.key == k) {
+                    self.start_confirm(p);
+                }
+            }
+            Some((k, PortAction::ToggleProblem)) => self.toggle_problem(k),
+            None => {}
         }
     }
 
-    fn port_card(&self, ui: &mut egui::Ui, p: &Port, width: f32) -> bool {
-        let kc = kind_color(p.kind);
+    fn toggle_problem(&mut self, k: PortKey) {
+        let Some(v) = self.verified.get_mut(&k) else {
+            return;
+        };
+        v.state = if v.state.bad() {
+            PortState::Unconfirmed
+        } else {
+            PortState::Problem
+        };
+        let name = v.name();
+        let (text, color) = if v.state.bad() {
+            (
+                trf!("{name} marked as faulty", "{name} marcado con fallo"),
+                RED,
+            )
+        } else {
+            (
+                trf!("{name}: problem cleared", "{name}: fallo quitado"),
+                MUTED,
+            )
+        };
+        self.push_log(text, color);
+    }
+
+    /// e.g. "position 2"; a "?" means the user hasn't confirmed it.
+    fn position_text(&self, gpu: &Gpu, o: Occupant) -> Option<String> {
+        let (n, sure) = self.brackets.get(&gpu.adapter)?.position(o)?;
+        let q = if sure { "" } else { "?" };
+        Some(trf!("position {n}{q}", "posición {n}{q}"))
+    }
+
+    fn problem_button(ui: &mut egui::Ui, state: PortState) -> bool {
+        let label = if state.bad() {
+            tr("Clear problem", "Quitar fallo")
+        } else {
+            tr("Mark problem", "Marcar fallo")
+        };
+        ui.button(label)
+            .on_hover_text(tr(
+                "Saw flicker, artifacts or drop-outs on this port? Mark it so the result shows it.",
+                "¿Viste parpadeos, manchas o cortes en este puerto? Márcalo para que salga en el resultado.",
+            ))
+            .clicked()
+    }
+
+    fn port_card(&self, ui: &mut egui::Ui, gpu: &Gpu, p: &Port, width: f32) -> Option<PortAction> {
         let v = self.verified.get(&p.key);
         let state = v.map(|v| v.state);
+        // Warnings seen earlier in the test stay, with their latest values.
         let flaps = self.flaps.get(&p.key).map(|t| t.len()).unwrap_or(0);
-        let warnings = diagnose(p, flaps);
-        let mut recheck = false;
+        let mut warnings = v.map(|v| v.warnings.clone()).unwrap_or_default();
+        for w in diagnose(p, flaps) {
+            merge_warning(&mut warnings, w);
+        }
+        let active = p.active.as_ref().filter(|m| m.width > 0);
+        let mut action = None;
         card(PANEL).show(ui, |ui| {
             ui.set_width(width - 38.0); // minus the card's margins and border
             ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                pill(ui, p.kind.short(), kc);
-                let title = match v {
-                    Some(v) => trf!(
-                        "{} · Port {}",
-                        "{} · Puerto {}",
-                        p.kind.label(),
-                        letter(v.order)
-                    ),
-                    None => p.kind.label().to_string(),
-                };
-                ui.label(RichText::new(title).size(15.0).strong());
-            });
-            ui.add_space(2.0);
-            ui.label(RichText::new(p.monitor.clone().unwrap_or_default()).size(14.0));
-            match &p.active {
-                Some(m) if m.width > 0 => {
-                    ui.label(RichText::new(format!("{}  ·  {}", mode_text(m), m.gdi_name.trim_start_matches(r"\\.\"))).size(SMALL).color(MUTED));
+                ui.horizontal(|ui| {
+                    pill(ui, p.kind.short(), kind_color(p.kind));
+                    let title = v.map_or_else(
+                        || p.kind.label().to_string(),
+                        |v| trf!("Port {}", "Puerto {}", letter(v.order)),
+                    );
+                    ui.label(RichText::new(title).size(15.0).strong());
+                    if let Some(t) = self.position_text(gpu, Occupant::Live(p.key)) {
+                        ui.label(RichText::new(t).size(SMALL).color(MUTED));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if active.is_some() {
+                            let s = state.unwrap_or(PortState::Unconfirmed);
+                            pill(ui, state_label(s), state_color(s));
+                        } else {
+                            pill(ui, tr("Detected, turned off", "Detectado, apagado"), AMBER);
+                        }
+                    });
+                });
+                ui.label(RichText::new(p.monitor.clone().unwrap_or_default()).size(14.0));
+                if let Some(m) = active {
+                    let mut facts = mode_text(m);
                     let ct = color_text(p.color);
                     if !ct.is_empty() {
-                        ui.label(RichText::new(ct).size(SMALL).color(MUTED));
+                        facts += &format!("  ·  {ct}");
                     }
+                    ui.label(RichText::new(facts).size(SMALL).color(MUTED));
                     if state == Some(PortState::NoPicture) {
                         ui.label(
-                            RichText::new(
-                                tr(
-"Windows sends a signal but no picture was confirmed. Check the monitor's input \
+                            RichText::new(tr(
+                                "Windows sends a signal but no picture was confirmed. Check the monitor's input \
                                  source; the monitor may be rejecting the signal, or the cable/adapter is failing.",
-"Windows envía señal, pero nadie confirmó la imagen. Revisa la entrada del monitor; puede estar rechazando la señal, o falla el cable o adaptador."),
-                            )
+                                "Windows envía señal, pero nadie confirmó la imagen. Revisa la entrada del monitor; \
+                                 puede estar rechazando la señal, o falla el cable o adaptador.",
+                            ))
                             .size(SMALL)
                             .color(RED),
                         );
                     }
-                    warning_list(ui, &warnings);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let s = state.unwrap_or(PortState::Unconfirmed);
-                        pill(ui, state_label(s), state_color(s));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .button(tr("Test pattern", "Patrón de prueba"))
-                                .on_hover_text(tr(
-                                    "Full-screen colour test on this monitor (Esc to close)",
-                                    "Prueba de color a pantalla completa en este monitor (Esc para cerrar)",
-                                ))
-                                .clicked()
-                            {
-                                pattern::open(pattern::PatternRequest {
-                                    x: m.x,
-                                    y: m.y,
-                                    width: m.width,
-                                    height: m.height,
-                                    title: format!(
-                                        "{}{}  ·  {}",
-                                        p.kind.label(),
-                                        v.map(|v| trf!(" · Port {}", " · Puerto {}", letter(v.order))).unwrap_or_default(),
-                                        p.monitor.clone().unwrap_or_default()
-                                    ),
-                                    subtitle: trf!(
-                                        "{}  —  if you can read this, the port works",
-                                        "{}  —  si puedes leer esto, el puerto funciona",
-                                        mode_text(m)
-                                    ),
-                                    start_mode: 0,
-                                    confirm: None,
-                                });
-                            }
-                            if state != Some(PortState::Waiting)
-                                && ui
-                                    .button(tr("Check picture", "Comprobar imagen"))
-                                    .on_hover_text(tr(
-"Ask on that monitor whether the picture shows (20 s)",
-"Pregunta en ese monitor si se ve la imagen (20 s)"))
-                                    .clicked()
-                            {
-                                recheck = true;
-                            }
-                        });
-                    });
-                }
-                _ => {
+                } else {
                     ui.label(
                         RichText::new(tr(
-"Windows sees the monitor but is not sending a picture to it (disabled or duplicated display).",
-"Windows ve el monitor, pero no le envía imagen (pantalla desactivada o duplicada)."))
-                            .size(SMALL)
-                            .color(MUTED),
+                            "Windows sees the monitor but is not sending a picture to it (disabled or duplicated display).",
+                            "Windows ve el monitor, pero no le envía imagen (pantalla desactivada o duplicada).",
+                        ))
+                        .size(SMALL)
+                        .color(MUTED),
                     );
-                    warning_list(ui, &warnings);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        pill(ui, tr("Detected, turned off", "Detectado, apagado"), AMBER);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(tr("Display settings", "Ajustes de pantalla")).on_hover_text(tr(
+                }
+                warning_list(ui, &warnings);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let Some(m) = active else {
+                        if ui
+                            .button(tr("Display settings", "Ajustes de pantalla"))
+                            .on_hover_text(tr(
                                 "Choose \"Extend these displays\" for this monitor",
                                 "Elige «Extender estas pantallas» para este monitor",
-                            )).clicked() {
-                                open_display_settings();
-                            }
+                            ))
+                            .clicked()
+                        {
+                            open_display_settings();
+                        }
+                        return;
+                    };
+                    if state != Some(PortState::Waiting)
+                        && ui
+                            .button(tr("Check picture", "Comprobar imagen"))
+                            .on_hover_text(tr(
+                                "Ask on that monitor whether the picture shows (20 s)",
+                                "Pregunta en ese monitor si se ve la imagen (20 s)",
+                            ))
+                            .clicked()
+                    {
+                        action = Some(PortAction::Check);
+                    }
+                    if ui
+                        .button(tr("Test pattern", "Patrón de prueba"))
+                        .on_hover_text(tr(
+                            "Full-screen colour test on this monitor (Esc to close)",
+                            "Prueba de color a pantalla completa en este monitor (Esc para cerrar)",
+                        ))
+                        .clicked()
+                    {
+                        pattern::open(pattern::PatternRequest {
+                            x: m.x,
+                            y: m.y,
+                            width: m.width,
+                            height: m.height,
+                            title: format!(
+                                "{}  ·  {}",
+                                v.map_or_else(|| p.kind.label().to_string(), Verified::name),
+                                p.monitor.clone().unwrap_or_default()
+                            ),
+                            subtitle: trf!(
+                                "{}  —  if you can read this, the port works",
+                                "{}  —  si puedes leer esto, el puerto funciona",
+                                mode_text(m)
+                            ),
+                            start_mode: 0,
+                            confirm: None,
                         });
+                    }
+                    if let Some(s) = state
+                        && s != PortState::Waiting
+                        && Self::problem_button(ui, s)
+                    {
+                        action = Some(PortAction::ToggleProblem);
+                    }
+                });
+            });
+        });
+        action
+    }
+
+    /// Ports tested earlier that have no monitor now, and dead ports.
+    fn earlier(&mut self, ui: &mut egui::Ui, gpu: &Gpu) -> Option<(PortKey, PortAction)> {
+        let gone: Vec<(&PortKey, &Verified)> = self
+            .verified_for(gpu)
+            .into_iter()
+            .filter(|(k, _)| !gpu.ports.iter().any(|p| p.key == **k && p.connected))
+            .collect();
+        let dead = self.dead_for(gpu);
+        if gone.is_empty() && dead.is_empty() {
+            return None;
+        }
+        section_title(
+            ui,
+            tr("Tested earlier", "Probados antes"),
+            tr("no monitor on them now", "ahora no tienen monitor"),
+        );
+        let badge = |ui: &mut egui::Ui, text: &str, tone: Color32| {
+            let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            ui.painter()
+                .circle_filled(r.center(), 14.0, tone.gamma_multiply(0.16));
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(14.0),
+                tone,
+            );
+        };
+        let mut action = None;
+        let mut remove = None;
+        card(PANEL).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let mut first = true;
+            let mut line = |ui: &mut egui::Ui| {
+                if !std::mem::take(&mut first) {
+                    ui.separator();
+                }
+            };
+            for (k, v) in &gone {
+                line(ui);
+                ui.horizontal(|ui| {
+                    badge(ui, &letter(v.order), state_color(v.state));
+                    ui.label(RichText::new(trf!("Port {}", "Puerto {}", letter(v.order))).strong());
+                    pill(ui, v.kind.short(), kind_color(v.kind));
+                    let mut facts = vec![v.monitor.clone(), v.mode.clone()];
+                    facts.extend(self.position_text(gpu, Occupant::Live(**k)));
+                    ui.label(RichText::new(facts.join("  ·  ")).size(SMALL).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Self::problem_button(ui, v.state) {
+                            action = Some((**k, PortAction::ToggleProblem));
+                        }
+                        ui.label(RichText::new(&v.at).size(SMALL).color(FAINT));
+                        pill(ui, state_label(v.state), state_color(v.state));
+                    });
+                });
+                if !v.warnings.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(40.0);
+                        ui.vertical(|ui| warning_list(ui, &v.warnings));
                     });
                 }
             }
-            });
+            for d in &dead {
+                line(ui);
+                ui.horizontal(|ui| {
+                    badge(ui, "!", RED);
+                    ui.label(RichText::new(tr("Dead port", "Puerto muerto")).strong());
+                    pill(ui, d.kind.short(), kind_color(d.kind));
+                    let mut facts = vec![tr("Nothing detected", "No se detectó nada").to_string()];
+                    facts.extend(self.position_text(gpu, Occupant::Dead(d.id)));
+                    ui.label(RichText::new(facts.join("  ·  ")).size(SMALL).color(MUTED))
+                        .on_hover_text(dead_note());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(tr("Remove", "Quitar"))
+                            .on_hover_text(tr(
+                                "Recorded by mistake, or the port works now",
+                                "Anotado por error, o el puerto ya funciona",
+                            ))
+                            .clicked()
+                        {
+                            remove = Some(d.id);
+                        }
+                        ui.label(RichText::new(&d.at).size(SMALL).color(FAINT));
+                        pill(ui, tr("no signal", "sin señal"), RED);
+                    });
+                });
+            }
         });
-        recheck
+        if let Some(id) = remove
+            && let Some(i) = self.dead.iter().position(|d| d.id == id)
+        {
+            let d = self.dead.remove(i);
+            self.push_log(
+                trf!(
+                    "{} port removed from the failed ports",
+                    "Puerto {} quitado de los fallos",
+                    d.kind.label()
+                ),
+                MUTED,
+            );
+        }
+        action
     }
 
     /// Button + guided check for a port where a plugged-in monitor isn't detected.
@@ -1741,6 +2243,15 @@ impl App {
             return;
         };
 
+        // The socket clicked in the drawing decides the type.
+        let target = self
+            .brackets
+            .get(&gpu.adapter)
+            .and_then(|b| b.target.map(|i| b.slots[i].kind));
+        if let (Step::Choose, Some(k)) = (check.step, target) {
+            check.kind = k;
+        }
+        let chosen = check.kind;
         let name = check.kind.label();
         let mut close = false;
         let mut record = false;
@@ -1755,8 +2266,8 @@ impl App {
             match check.step {
                 Step::Choose => {
                     title(ui, tr(
-"Which type of port shows nothing?",
-"¿En qué tipo de puerto no aparece nada?"), TEXT);
+"Which port shows nothing?",
+"¿En qué puerto no aparece nada?"), TEXT);
                     ui.horizontal(|ui| {
                         for k in &kinds {
                             ui.selectable_value(&mut check.kind, *k, k.label());
@@ -1765,9 +2276,9 @@ impl App {
                     body(
                         ui,
                         tr(
-"Leave the cable in that port, with the monitor turned on and set to the right input. \
+"Click it in the drawing above, or just pick its type. Leave the cable in that port, with the monitor turned on and set to the right input. \
                          Only have one monitor? Put it back on a port that works and use the second button.",
-"Deja el cable en ese puerto, con el monitor encendido y en la entrada correcta. ¿Solo tienes un monitor? Devuélvelo a un puerto que funcione y usa el segundo botón."),
+"Haz clic en él en el dibujo de arriba, o elige solo el tipo. Deja el cable en ese puerto, con el monitor encendido y en la entrada correcta. ¿Solo tienes un monitor? Devuélvelo a un puerto que funcione y usa el segundo botón."),
                     );
                     ui.horizontal(|ui| {
                         if ui.add(primary(tr(
@@ -1880,8 +2391,19 @@ impl App {
                 }
             }
         });
+        if check.kind != chosen
+            && let Some(b) = self.brackets.get_mut(&gpu.adapter)
+        {
+            b.target = None;
+        }
         if record {
+            self.next_dead_id += 1;
+            // Only the socket the user clicked is known for sure.
+            if let Some(b) = self.brackets.get_mut(&gpu.adapter) {
+                b.suggested = None;
+            }
             self.dead.push(DeadPort {
+                id: self.next_dead_id,
                 adapter: gpu.adapter,
                 kind: check.kind,
                 at: now_hms(),
@@ -1897,177 +2419,6 @@ impl App {
         }
         if !close {
             self.no_signal = Some(check);
-        }
-    }
-
-    fn verified_list(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
-        let rows: Vec<(
-            PortKey,
-            usize,
-            ConnectorKind,
-            String,
-            String,
-            PortState,
-            Vec<Warning>,
-        )> = self
-            .verified_for(gpu)
-            .iter()
-            .map(|(k, v)| {
-                (
-                    **k,
-                    v.order,
-                    v.kind,
-                    format!("{}  ·  {}", v.monitor, v.mode),
-                    v.at.clone(),
-                    v.state,
-                    v.warnings.clone(),
-                )
-            })
-            .collect();
-        section_title(
-            ui,
-            tr("Tested ports", "Puertos probados"),
-            tr(
-                "every port that had a monitor",
-                "cada puerto que tuvo un monitor",
-            ),
-        );
-        let mut toggle: Option<PortKey> = None;
-        let dead: Vec<(usize, ConnectorKind, String)> = self
-            .dead
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.adapter == gpu.adapter)
-            .map(|(i, d)| (i, d.kind, d.at.clone()))
-            .collect();
-        let mut remove_dead: Option<usize> = None;
-        card(PANEL).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if rows.is_empty() && dead.is_empty() {
-                ui.label(
-                    RichText::new(tr("Nothing tested yet.", "Aún no has probado nada."))
-                        .color(FAINT),
-                );
-                return;
-            }
-            for (i, (key, order, kind, desc, at, state, warnings)) in rows.iter().enumerate() {
-                if i > 0 {
-                    ui.separator();
-                }
-                let problem = &state.bad();
-                let tone = state_color(*state);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 14.0, tone.gamma_multiply(0.16));
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        letter(*order),
-                        FontId::proportional(14.0),
-                        tone,
-                    );
-                    ui.label(RichText::new(trf!("Port {}", "Puerto {}", letter(*order))).strong());
-                    pill(ui, kind.label(), kind_color(*kind));
-                    ui.label(RichText::new(desc).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if *problem {
-                            tr("Clear problem", "Quitar fallo")
-                        } else {
-                            tr("Mark problem", "Marcar fallo")
-                        };
-                        if ui
-                            .add(Button::new(RichText::new(label).size(SMALL)))
-                            .on_hover_text(tr(
-"Saw flicker, artifacts or drop-outs on this port? Mark it so the result shows it.",
-"¿Viste parpadeos, manchas o cortes en este puerto? Márcalo para que salga en el resultado."))
-                            .clicked()
-                        {
-                            toggle = Some(*key);
-                        }
-                        ui.label(RichText::new(at).size(SMALL).color(FAINT));
-                        pill(ui, state_label(*state), state_color(*state));
-                    });
-                });
-                if !warnings.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(40.0);
-                        ui.vertical(|ui| warning_list(ui, warnings));
-                    });
-                }
-            }
-            for (i, (index, kind, at)) in dead.iter().enumerate() {
-                if i > 0 || !rows.is_empty() {
-                    ui.separator();
-                }
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(r.center(), 14.0, RED.gamma_multiply(0.16));
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        "!",
-                        FontId::proportional(14.0),
-                        RED,
-                    );
-                    ui.label(RichText::new(tr("Dead port", "Puerto muerto")).strong());
-                    pill(ui, kind.label(), kind_color(*kind));
-                    ui.label(
-                        RichText::new(tr("Nothing detected", "No se detectó nada")).color(MUTED),
-                    )
-                    .on_hover_text(dead_note());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(Button::new(
-                                RichText::new(tr("Remove", "Quitar")).size(SMALL),
-                            ))
-                            .on_hover_text(tr(
-                                "Recorded by mistake, or the port works now",
-                                "Anotado por error, o el puerto ya funciona",
-                            ))
-                            .clicked()
-                        {
-                            remove_dead = Some(*index);
-                        }
-                        ui.label(RichText::new(at).size(SMALL).color(FAINT));
-                        pill(ui, tr("no signal", "sin señal"), RED);
-                    });
-                });
-            }
-        });
-        if let Some(i) = remove_dead {
-            let d = self.dead.remove(i);
-            self.push_log(
-                trf!(
-                    "{} port removed from the failed ports",
-                    "Puerto {} quitado de los fallos",
-                    d.kind.label()
-                ),
-                MUTED,
-            );
-        }
-        if let Some(k) = toggle {
-            if let Some(v) = self.verified.get_mut(&k) {
-                v.state = if v.state.bad() {
-                    PortState::Unconfirmed
-                } else {
-                    PortState::Problem
-                };
-                let name = v.name();
-                let (text, color) = if v.state.bad() {
-                    (
-                        trf!("{name} marked as faulty", "{name} marcado con fallo"),
-                        RED,
-                    )
-                } else {
-                    (
-                        trf!("{name}: problem cleared", "{name}: fallo quitado"),
-                        MUTED,
-                    )
-                };
-                self.push_log(text, color);
-            }
         }
     }
 
@@ -2107,11 +2458,45 @@ impl App {
             )
         };
 
+        let bracket = self.brackets.get(&gpu.adapter);
+        let place = |o: Occupant| match bracket.and_then(|b| b.position(o)) {
+            Some((n, true)) => n.to_string(),
+            Some((n, false)) => format!("{n} (?)"),
+            None => "-".to_string(),
+        };
+        // The same drawing as in the app, left to right.
+        let sockets: String = bracket
+            .map(|b| b.slots.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let (who, text, class) = match s.occupant {
+                    Some(o) => {
+                        let (who, text, color) = self.occupant_info(o);
+                        let class = match color {
+                            GREEN => "good",
+                            RED => "bad",
+                            _ => "warn",
+                        };
+                        (who, text, class)
+                    }
+                    None => ("&nbsp;".into(), tr("not tested", "sin probar"), "muted"),
+                };
+                format!(
+                    "<div class=\"socket {class}\"><b>{who}</b><span>{} · {}</span><span>{text}</span></div>",
+                    i + 1,
+                    s.kind.short()
+                )
+            })
+            .collect();
+
         let mut rows = String::new();
-        for (_, v) in &verified {
+        for (k, v) in &verified {
             rows += &format!(
-                "<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td class=\"muted\">{}</td></tr>\n",
+                "<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"{}\">{}</td><td class=\"muted\">{}</td></tr>\n",
                 trf!("Port {}", "Puerto {}", letter(v.order)),
+                place(Occupant::Live(**k)),
                 v.kind.label(),
                 esc(&v.monitor),
                 esc(&v.mode),
@@ -2133,8 +2518,9 @@ impl App {
         }
         for d in &dead {
             rows += &format!(
-                "<tr><td><b>{}</b></td><td>{}</td><td>-</td><td>-</td><td>-</td><td>{}</td><td class=\"bad\">{}</td><td class=\"muted\">{}</td></tr>\n",
+                "<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>-</td><td>-</td><td>-</td><td>{}</td><td class=\"bad\">{}</td><td class=\"muted\">{}</td></tr>\n",
                 tr("Dead port", "Puerto muerto"),
+                place(Occupant::Dead(d.id)),
                 d.kind.label(),
                 d.at,
                 tr("no signal", "sin señal"),
@@ -2143,7 +2529,7 @@ impl App {
         }
         if rows.is_empty() {
             rows = format!(
-                "<tr><td colspan=8 class=muted>{}</td></tr>",
+                "<tr><td colspan=9 class=muted>{}</td></tr>",
                 tr("No port was tested.", "No se probó ningún puerto.")
             );
         }
@@ -2156,6 +2542,7 @@ impl App {
             .collect();
         let heads: String = [
             tr("Port", "Puerto"),
+            tr("Position", "Posición"),
             tr("Type", "Tipo"),
             "Monitor",
             tr("Mode", "Modo"),
@@ -2169,8 +2556,8 @@ impl App {
         .collect();
         let title = tr("Port Check report", "Reporte de Port Check");
         let legend = tr(
-            "\"Picture confirmed\": the tester saw the picture. \"Not confirmed yet\": Windows sends a signal through the port, but nobody confirmed the picture. \"No picture\": nobody confirmed it within 20 seconds, so the monitor probably rejected the signal or the cable/adapter failed. \"Problem\": the tester saw a bad picture. \"No signal\": nothing was detected on that port, but the same cable and monitor worked on another one.",
-            "«Imagen confirmada»: la persona vio la imagen. «Sin confirmar»: Windows envía señal por el puerto, pero nadie confirmó la imagen. «Sin imagen»: nadie la confirmó en 20 segundos, así que el monitor probablemente rechazó la señal o falló el cable o adaptador. «Con problema»: la imagen se veía mal. «Sin señal»: no se detectó nada en ese puerto, pero el mismo cable y monitor funcionaron en otro.",
+            "\"Picture confirmed\": the tester saw the picture. \"Not confirmed yet\": Windows sends a signal through the port, but nobody confirmed the picture. \"No picture\": nobody confirmed it within 20 seconds, so the monitor probably rejected the signal or the cable/adapter failed. \"Problem\": the tester saw a bad picture. \"No signal\": nothing was detected on that port, but the same cable and monitor worked on another one. \"Position\": place on the card as drawn above, from left to right; (?) means the tester didn't confirm it.",
+            "«Imagen confirmada»: la persona vio la imagen. «Sin confirmar»: Windows envía señal por el puerto, pero nadie confirmó la imagen. «Sin imagen»: nadie la confirmó en 20 segundos, así que el monitor probablemente rechazó la señal o falló el cable o adaptador. «Con problema»: la imagen se veía mal. «Sin señal»: no se detectó nada en ese puerto, pero el mismo cable y monitor funcionaron en otro. «Posición»: lugar en la tarjeta según el dibujo, de izquierda a derecha; (?) significa que la persona no lo confirmó.",
         );
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let stamp = format!(
@@ -2180,7 +2567,9 @@ impl App {
         let html = format!(
             r#"<!DOCTYPE html><html lang="{lang}"><head><meta charset="utf-8"><title>{title}</title><style>
 body{{background:#0c0e12;color:#eaecf1;font:15px "Segoe UI",system-ui,sans-serif;margin:0;padding:40px}}
-.wrap{{max-width:900px;margin:auto}} h1{{margin:0 0 4px;font-size:26px}} .muted{{color:#8a92a3}}
+.wrap{{max-width:1000px;margin:auto}}
+.sockets{{display:flex;flex-wrap:wrap;gap:8px}} .socket{{border:2px solid;border-radius:8px;padding:8px 14px;text-align:center;font-size:13px}}
+.socket b,.socket span{{display:block}} .socket b{{font-size:17px}} h1{{margin:0 0 4px;font-size:26px}} .muted{{color:#8a92a3}}
 .card{{background:#15181f;border:1px solid #262b36;border-radius:14px;padding:20px 24px;margin:18px 0}}
 .verdict{{font-size:20px;font-weight:700}} .good{{color:#4ade80}} .warn{{color:#fbbf24}} .bad{{color:#f87171}}
 table{{width:100%;border-collapse:collapse}} th,td{{text-align:left;padding:9px 8px;border-bottom:1px solid #262b36}}
@@ -2188,7 +2577,7 @@ th{{color:#8a92a3;font-weight:600;font-size:13px}}</style></head><body><div clas
 <h1>{title}</h1><div class="muted">{stamp} · Port Check v{ver}</div>
 <div class="card"><div class="verdict {vclass}">{verdict}</div>
 <p><b>{gpu}</b><br><span class="muted">Driver {drv} · {vram}</span></p>
-<p class="muted">{expected}</p></div>
+<p class="muted">{expected}</p><div class="sockets">{sockets}</div></div>
 <div class="card"><table><tr>{heads}</tr>
 {rows}</table></div>
 <p class="muted">{legend}</p>
@@ -2305,8 +2694,11 @@ th{{color:#8a92a3;font-weight:600;font-size:13px}}</style></head><body><div clas
                     }
                 });
             });
+        if !self.advanced {
+            return;
+        }
         egui::CollapsingHeader::new(RichText::new(tr("Activity", "Actividad")).color(MUTED))
-            .default_open(false)
+            .default_open(true)
             .show(ui, |ui| {
                 card(PANEL).show(ui, |ui| {
                     ui.set_width(ui.available_width());

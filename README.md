@@ -14,11 +14,13 @@ Nothing to install. Download `PortCheck.exe` (about 6 MB) from the [latest relea
 ## How to test the ports
 
 1. Open **PortCheck.exe**. It finds the NVIDIA card and shows every monitor that's connected.
-2. Check the port counts. The app fills in the usual layout for GeForce cards from the GTX 10 to the RTX 50 series, but brands differ: match it to the back of your card with **−/+** and **Add type**.
-3. Follow **Next step**: it always shows the one thing to do now. Plug a monitor into one port. Within a second it shows up under **Connected now** and gets a letter (Port A, B…). That monitor then asks **Can you see this picture?** Click it or press Enter to confirm.
+2. Check the drawing of the back of the card. The app fills in the usual ports for GeForce cards from the GTX 10 to the RTX 50 series, but brands differ: click **Adjust ports** to change the counts and the order, or to flip the drawing.
+3. Follow **Next step**: it always shows the one thing to do now. Plug a monitor into the port highlighted in the drawing, or click another one first if you prefer to use that. Within a second it shows up under **Connected now** and gets a letter (Port A, B…). That monitor then asks **Can you see this picture?** Click it or press Enter to confirm.
 4. For a closer look, click **Test pattern** to fill that monitor with colour bars. Click or press Space to cycle through solid white, red, green, blue, black, a gradient (to spot dead pixels and banding) and a motion test (a moving bar that shows flicker, sparkles or drop-outs from a bad port or cable). Press Esc to close.
-   If the picture looks wrong, click **Mark problem** on that port in **Tested ports**.
+   If the picture looks wrong, click **Mark problem** on that port. Ports that no longer have a monitor move to **Tested earlier**.
 5. Move the cable to the next port and repeat. When the whole ring is green, the card's outputs are working.
+
+Windows can't tell where a port is on the card, so the app assumes you used the highlighted one. A position with a **?** is a guess, for example for monitors that were already plugged in: click that port in the drawing, then its real place. The report includes the same drawing.
 
 A port only counts as working when you confirm the picture:
 
@@ -47,7 +49,7 @@ Click **Plugged in a monitor and nothing shows up?** to find out why. The app wa
 - **It works there:** the first port is the likely cause. It's recorded as a dead port, in the app and in the report.
 - **It doesn't work there either:** the cable, adapter or monitor is the likely cause, and the port isn't recorded as failed.
 
-**No picture? Troubleshooting** in the app lists more things to try. To stop the app from asking by itself on each new port, untick **Options → Ask on each new port**; you can still use **Check picture**.
+**No picture? Troubleshooting** in the app lists more things to try. To stop the app from asking by itself on each new port, untick **Options → Ask on each new port**; you can still use **Check picture**. **Options → Advanced details** shows the activity log and every output the driver reports.
 
 ## More
 
@@ -91,6 +93,7 @@ src/display.rs   output detection
 src/pattern.rs   full-screen test pattern
 src/nosignal.rs  guided check for ports where nothing is detected
 src/guide.rs     counts the results and picks the next step
+src/bracket.rs   which port in the drawing each result belongs to
 src/profile.rs   usual port layout per GeForce model
 src/lang.rs      English / Spanish texts
 examples/        dev helpers (list outputs, pattern demo)

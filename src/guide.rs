@@ -48,48 +48,26 @@ impl Tally {
     }
 }
 
-pub fn tally(
-    expected: &BTreeMap<ConnectorKind, u32>,
-    tested: &[(ConnectorKind, PortState)],
-    dead: &[ConnectorKind],
-) -> Vec<Tally> {
-    let mut by_kind: BTreeMap<ConnectorKind, Vec<PortState>> = BTreeMap::new();
-    for (k, s) in tested {
-        by_kind.entry(*k).or_default().push(*s);
+/// Counts the card's sockets by type. A dead port counts as `NoPicture`.
+pub fn tally(slots: &[(ConnectorKind, Option<PortState>)]) -> Vec<Tally> {
+    let mut by_kind: BTreeMap<ConnectorKind, Tally> = BTreeMap::new();
+    for (kind, state) in slots {
+        let t = by_kind.entry(*kind).or_insert(Tally {
+            kind: *kind,
+            expected: 0,
+            confirmed: 0,
+            unconfirmed: 0,
+            bad: 0,
+        });
+        t.expected += 1;
+        match state {
+            None => {}
+            Some(PortState::Confirmed) => t.confirmed += 1,
+            Some(PortState::Unconfirmed | PortState::Waiting) => t.unconfirmed += 1,
+            Some(PortState::NoPicture | PortState::Problem) => t.bad += 1,
+        }
     }
-    // The USB-C port of RTX 20 cards can show up as one more DisplayPort: count the
-    // DisplayPorts that don't fit on the card as the USB-C one.
-    let n = |k| expected.get(&k).copied().unwrap_or(0) as usize;
-    let dead_dp = dead
-        .iter()
-        .filter(|k| **k == ConnectorKind::DisplayPort)
-        .count();
-    let mut dp = by_kind
-        .remove(&ConnectorKind::DisplayPort)
-        .unwrap_or_default();
-    let usbc = by_kind.entry(ConnectorKind::UsbC).or_default();
-    while dp.len() + dead_dp > n(ConnectorKind::DisplayPort) && usbc.len() < n(ConnectorKind::UsbC)
-    {
-        let Some(s) = dp.pop() else { break };
-        usbc.push(s);
-    }
-    by_kind.insert(ConnectorKind::DisplayPort, dp);
-
-    expected
-        .iter()
-        .map(|(kind, expected)| {
-            let states = by_kind.get(kind).map(Vec::as_slice).unwrap_or_default();
-            let count = |f: &dyn Fn(PortState) -> bool| states.iter().filter(|s| f(**s)).count();
-            Tally {
-                kind: *kind,
-                expected: *expected,
-                confirmed: count(&|s| s == PortState::Confirmed) as u32,
-                unconfirmed: count(&|s| matches!(s, PortState::Unconfirmed | PortState::Waiting))
-                    as u32,
-                bad: (count(&|s| s.bad()) + dead.iter().filter(|k| *k == kind).count()) as u32,
-            }
-        })
-        .collect()
+    by_kind.into_values().collect()
 }
 
 /// A port that has a monitor right now.
@@ -176,17 +154,16 @@ mod tests {
             state: Some(state),
         }
     }
-    fn card() -> BTreeMap<ConnectorKind, u32> {
-        BTreeMap::from([(DisplayPort, 3), (Hdmi, 1)])
+    /// 3 DisplayPort + 1 HDMI with these results.
+    fn card(dp: [Option<PortState>; 3], hdmi: Option<PortState>) -> Vec<Tally> {
+        let mut slots: Vec<_> = dp.into_iter().map(|s| (DisplayPort, s)).collect();
+        slots.push((Hdmi, hdmi));
+        tally(&slots)
     }
 
     #[test]
     fn a_signal_alone_is_not_a_confirmed_port() {
-        let t = tally(
-            &card(),
-            &[(DisplayPort, Unconfirmed), (Hdmi, Confirmed)],
-            &[],
-        );
+        let t = card([Some(Unconfirmed), None, None], Some(Confirmed));
         assert_eq!((t[0].confirmed, t[0].unconfirmed, t[0].left()), (0, 1, 3));
         assert_eq!((t[1].confirmed, t[1].left()), (1, 0));
         let next = next_step(
@@ -200,32 +177,30 @@ mod tests {
 
     #[test]
     fn walks_through_the_ports_until_done() {
-        let t = tally(&card(), &[(DisplayPort, Confirmed)], &[DisplayPort]);
+        let here = [plugged(1, Confirmed)];
+        let t = card([Some(Confirmed), Some(NoPicture), None], None);
+        let next = next_step(&here, &t, 1, false);
         assert_eq!(
-            next_step(&[plugged(1, Confirmed)], &t, 1, false),
+            next,
             Next::Plug {
                 kind: DisplayPort,
                 left: 1
             }
         );
-        let tested = [
-            (DisplayPort, Confirmed),
-            (DisplayPort, Problem),
-            (Hdmi, Confirmed),
-        ];
-        let t = tally(&card(), &tested, &[DisplayPort]);
-        assert_eq!(
-            next_step(&[plugged(1, Confirmed)], &t, 2, false),
-            Next::Done { bad: 2 }
+        let t = card(
+            [Some(Confirmed), Some(NoPicture), Some(Problem)],
+            Some(Confirmed),
         );
+        assert_eq!(next_step(&here, &t, 2, false), Next::Done { bad: 2 });
     }
 
     #[test]
     fn monitor_on_the_motherboard() {
-        let t = tally(&card(), &[], &[]);
+        let t = card([None; 3], None);
         assert_eq!(next_step(&[], &t, 0, true), Next::WrongCard);
+        let next = next_step(&[], &t, 0, false);
         assert_eq!(
-            next_step(&[], &t, 0, false),
+            next,
             Next::Plug {
                 kind: DisplayPort,
                 left: 3
@@ -234,15 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn usb_c_reported_as_displayport_fills_the_usb_c_slot() {
-        let rtx2080 = BTreeMap::from([(DisplayPort, 3), (Hdmi, 1), (UsbC, 1)]);
-        let t = tally(&rtx2080, &[(DisplayPort, Confirmed); 4], &[]);
-        assert_eq!(t.iter().map(|t| t.left()).collect::<Vec<_>>(), [0, 1, 0]);
-    }
-
-    #[test]
     fn no_ports_expected_is_not_a_pass() {
-        let t = tally(&BTreeMap::new(), &[], &[]);
-        assert_eq!(next_step(&[], &t, 0, false), Next::SetPorts);
+        assert_eq!(next_step(&[], &tally(&[]), 0, false), Next::SetPorts);
     }
 }
