@@ -1,6 +1,6 @@
 [package]
 name = "gpu-port-check"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 description = "Check that every display output (DisplayPort / HDMI) on your graphics card works"
