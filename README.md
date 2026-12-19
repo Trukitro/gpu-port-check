@@ -37,6 +37,8 @@ If nothing appears in the app at all when you plug in, the port, cable or adapte
 
 Each port card also shows the monitor's colour depth (8-bit / 10-bit) and whether HDR is on, and the GPU header shows the driver version. The app plays a chime when a port works and an error sound when it doesn't, and flashes in the taskbar, so you can follow along from behind the PC. Turn the sounds off with **Sound**.
 
+The interface scales with the window: maximize it for larger text and buttons, or shrink it to keep it in a corner.
+
 When you're done, click **Save report** to put an HTML summary on the Desktop (GPU, driver, every port tested and its result). It's handy for sending the result to someone.
 
 ## Build from source
