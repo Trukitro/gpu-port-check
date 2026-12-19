@@ -17,7 +17,7 @@ Nothing to install. Download `PortCheck.exe` (about 6 MB) from the [latest relea
 2. Set the port counts to match the back of the card with **−/+**. The default is 3× DisplayPort and 1× HDMI, which is the usual layout on the RTX 3070 and RTX 4060 Ti.
 3. Plug a monitor into one port. Within a second it shows up under **Connected now** and gets a letter (Port A, B…). That monitor then asks **Can you see this picture?** Click it or press Enter to confirm.
 4. Click **Test pattern** to fill that monitor with colour bars. Click or press Space to cycle through solid white, red, green, blue, black, a gradient (to spot dead pixels and banding) and a motion test (a moving bar that shows flicker, sparkles or drop-outs from a bad port or cable). Press Esc to close.
-   If the picture looks wrong, click **Mark problem** on that port in **Verified ports**.
+   If the picture looks wrong, click **Mark problem** on that port in **Tested ports**.
 5. Move the cable to the next port and repeat. When the ring shows every port, the card's outputs are working.
 
 ## When a port doesn't give a picture
@@ -31,7 +31,16 @@ The app looks for the problems Windows can see and explains each one on the port
 - **The connection keeps dropping.** The link went up and down three or more times within a minute.
 - **Detected · no picture.** Windows sees the monitor but isn't using it. Click **Display settings** and pick *Extend these displays*.
 
-If nothing appears in the app at all when you plug in, the port, cable or adapter isn't making contact. Open **No picture? Troubleshooting** in the app for what to try. To skip the confirm question, untick **Confirm picture**.
+### When nothing shows up at all
+
+Windows only notices a port when a monitor answers on it. A cable or a passive adapter with no monitor at the other end isn't detected, and a dead port looks the same as an empty one.
+
+Click **Plugged in a monitor and nothing shows up?** to find out why. The app waits 15 seconds for the monitor, then asks you to try the same cable and monitor on a port that works:
+
+- **It works there:** the first port is the likely cause. It's recorded as a dead port, in the app and in the report.
+- **It doesn't work there either:** the cable, adapter or monitor is the likely cause, and the port isn't recorded as failed.
+
+**No picture? Troubleshooting** in the app lists more things to try. To skip the confirm question, untick **Confirm picture**.
 
 ## More
 
@@ -64,6 +73,7 @@ The driver often reports more outputs than the card physically has, for example 
 src/main.rs      UI
 src/display.rs   output detection
 src/pattern.rs   full-screen test pattern
+src/nosignal.rs  guided check for ports where nothing is detected
 examples/        dev helpers (list outputs, pattern demo)
 ```
 

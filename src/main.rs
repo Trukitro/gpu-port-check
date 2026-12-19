@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod nosignal;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{PI, TAU};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -11,6 +13,8 @@ use eframe::egui::{
 };
 use gpu_port_check::display::{self, ActiveMode, ConnectorKind, Gpu, Port, PortKey, VENDOR_NVIDIA};
 use gpu_port_check::pattern::{self, ConfirmResult};
+
+use nosignal::{NoSignal, Step, Swap};
 
 // ---------- palette ----------
 const BG: Color32 = Color32::from_rgb(12, 14, 18);
@@ -185,6 +189,16 @@ struct LogLine {
     color: Color32,
 }
 
+/// A port where nothing was detected although the same cable and monitor work elsewhere.
+/// Windows can't see such a port, so it has no `PortKey`.
+struct DeadPort {
+    adapter: (u32, i32),
+    kind: ConnectorKind,
+    at: String,
+}
+
+const DEAD_NOTE: &str = "Nothing detected; the same cable and monitor worked on another port.";
+
 struct App {
     gpus: Vec<Gpu>,
     error: Option<String>,
@@ -203,6 +217,9 @@ struct App {
     pending: Vec<(PortKey, Receiver<ConfirmResult>)>,
     /// Recent connect/disconnect times per port, to spot unstable links.
     flaps: BTreeMap<PortKey, Vec<Instant>>,
+    dead: Vec<DeadPort>,
+    /// The "nothing shows up" guided check, while it's open.
+    no_signal: Option<NoSignal>,
 }
 
 impl App {
@@ -225,6 +242,8 @@ impl App {
             confirm_each: true,
             pending: Vec::new(),
             flaps: BTreeMap::new(),
+            dead: Vec::new(),
+            no_signal: None,
         };
         app.poll();
         app
@@ -659,6 +678,19 @@ impl eframe::App for App {
             self.poll();
         }
         self.check_confirms();
+        // Switching to another GPU cancels the check.
+        self.no_signal.take_if(|c| c.adapter != self.selected);
+        let current = self.seen_on(self.selected);
+        if let Some(c) = &mut self.no_signal {
+            let before = c.step;
+            c.update(Instant::now(), &current);
+            if c.step != before {
+                self.alerts.push(match c.step {
+                    Step::Appeared | Step::Swapping(Swap::KnownGood) => Alert::Good,
+                    _ => Alert::Bad,
+                });
+            }
+        }
         // Handy when you're behind the PC swapping cables: a chime (good) or an
         // error sound (bad), plus a taskbar flash.
         let alerts = std::mem::take(&mut self.alerts);
@@ -683,7 +715,7 @@ impl eframe::App for App {
             ));
         }
         // Poll faster while a prompt is open so its answer shows up at once.
-        ctx.request_repaint_after(if self.pending.is_empty() {
+        ctx.request_repaint_after(if self.pending.is_empty() && self.no_signal.is_none() {
             POLL_EVERY
         } else {
             Duration::from_millis(200)
@@ -719,6 +751,7 @@ impl eframe::App for App {
                             Some(gpu) => {
                                 self.summary(ui, &gpu);
                                 self.connected_now(ui, &gpu);
+                                self.nothing_shows_up(ui, &gpu);
                                 self.verified_list(ui, &gpu);
                                 self.details(ui, &gpu);
                             }
@@ -800,6 +833,8 @@ impl App {
                     .clicked()
                 {
                     self.verified.clear();
+                    self.dead.clear();
+                    self.no_signal = None;
                     self.push_log("Test reset".into(), MUTED);
                 }
                 let visible: Vec<((u32, i32), String)> = self
@@ -840,6 +875,22 @@ impl App {
         ui.add_space(8.0);
     }
 
+    /// Ports of one GPU that have a monitor right now.
+    fn seen_on(&self, adapter: (u32, i32)) -> BTreeSet<PortKey> {
+        self.seen
+            .keys()
+            .filter(|k| k.adapter == adapter)
+            .copied()
+            .collect()
+    }
+
+    fn dead_for(&self, gpu: &Gpu) -> Vec<&DeadPort> {
+        self.dead
+            .iter()
+            .filter(|d| d.adapter == gpu.adapter)
+            .collect()
+    }
+
     fn verified_for(&self, gpu: &Gpu) -> Vec<(&PortKey, &Verified)> {
         let mut v: Vec<_> = self
             .verified
@@ -870,6 +921,7 @@ impl App {
                 )
             })
             .collect();
+        let dead: Vec<ConnectorKind> = self.dead_for(gpu).iter().map(|d| d.kind).collect();
         let count = |k: ConnectorKind| kinds_verified.iter().filter(|v| **v == k).count() as u32;
         let total_expected: u32 = self.expected.values().sum();
         let done: u32 = self.expected.iter().map(|(k, n)| count(*k).min(*n)).sum();
@@ -894,13 +946,18 @@ impl App {
                     for k in kinds {
                         let got = count(k);
                         let n = self.expected[&k];
+                        let bad = dead.iter().filter(|d| **d == k).count() as u32;
                         ui.horizontal(|ui| {
                             ui.add_sized([110.0, 22.0], egui::Label::new(RichText::new(k.label()).color(kind_color(k)).strong()));
-                            for i in 0..n.max(got) {
-                                dot(ui, if i < got { GREEN } else { FAINT }, i < got);
+                            for i in 0..n.max(got + bad) {
+                                let color = if i < got { GREEN } else if i < got + bad { RED } else { FAINT };
+                                dot(ui, color, i < got + bad);
                             }
                             let status = if got >= n && n > 0 { RichText::new("all working").color(GREEN) } else { RichText::new(format!("{got} of {n} tested")).color(MUTED) };
                             ui.label(status.size(12.5));
+                            if bad > 0 {
+                                ui.label(RichText::new(format!("{bad} with no signal")).size(12.5).color(RED));
+                            }
                             ui.add_space(6.0);
                             let e = self.expected.get_mut(&k).unwrap();
                             if ui.add(Button::new("−").min_size(vec2(26.0, 22.0))).on_hover_text("Fewer ports of this type on the card").clicked() && *e > 0 {
@@ -923,6 +980,22 @@ impl App {
                 });
             });
 
+            if !dead.is_empty() {
+                ui.add_space(6.0);
+                Frame::new().fill(RED.gamma_multiply(0.12)).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let names: Vec<&str> = dead.iter().map(|k| k.label()).collect();
+                    ui.label(
+                        RichText::new(format!(
+                            "No signal from {} port(s): {}. The same cable and monitor worked on another port, so the port itself is the likely cause.",
+                            dead.len(),
+                            names.join(", ")
+                        ))
+                        .color(RED)
+                        .strong(),
+                    );
+                });
+            }
             if !problems.is_empty() {
                 ui.add_space(6.0);
                 Frame::new().fill(RED.gamma_multiply(0.12)).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
@@ -936,7 +1009,7 @@ impl App {
                         .strong(),
                     );
                 });
-            } else if done >= total_expected && total_expected > 0 {
+            } else if dead.is_empty() && done >= total_expected && total_expected > 0 {
                 ui.add_space(6.0);
                 Frame::new().fill(GREEN.gamma_multiply(0.12)).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -1105,6 +1178,159 @@ impl App {
         recheck
     }
 
+    /// Button + guided check for a port where a plugged-in monitor isn't detected.
+    fn nothing_shows_up(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
+        let primary = |text: &str| {
+            Button::new(
+                RichText::new(text)
+                    .color(Color32::from_rgb(10, 20, 12))
+                    .strong(),
+            )
+            .fill(ACCENT)
+        };
+        let Some(mut check) = self.no_signal.take() else {
+            if ui
+                .button("Plugged in a monitor and nothing shows up?")
+                .on_hover_text(
+                    "Find out whether the port or the cable is to blame, and record a dead port",
+                )
+                .clicked()
+            {
+                let good = self
+                    .verified_for(gpu)
+                    .iter()
+                    .filter(|(_, v)| v.state.counts())
+                    .map(|(k, _)| **k)
+                    .collect();
+                self.no_signal = Some(NoSignal::new(
+                    gpu.adapter,
+                    ConnectorKind::DisplayPort,
+                    self.seen_on(gpu.adapter),
+                    good,
+                ));
+            }
+            return;
+        };
+
+        let name = check.kind.label();
+        let mut close = false;
+        let mut record = false;
+        card(PANEL).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = |ui: &mut egui::Ui, t: &str, c: Color32| {
+                ui.label(RichText::new(t).size(15.0).strong().color(c));
+            };
+            let body = |ui: &mut egui::Ui, t: &str| {
+                ui.label(RichText::new(t).size(12.5).color(MUTED));
+            };
+            match check.step {
+                Step::Choose => {
+                    title(ui, "Which type of port shows nothing?", TEXT);
+                    ui.horizontal(|ui| {
+                        for k in self.expected.keys() {
+                            ui.selectable_value(&mut check.kind, *k, k.label());
+                        }
+                    });
+                    body(
+                        ui,
+                        "Leave the cable in that port, with the monitor turned on and set to the right input. \
+                         Only have one monitor? Put it back on a port that works and use the second button.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add(primary("Start check")).clicked() {
+                            check.step = Step::Waiting { since: Instant::now() };
+                        }
+                        if ui.button("I already tried the same cable on another port").clicked() {
+                            check.step = Step::Swapping(Swap::Nothing);
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                }
+                Step::Waiting { since } => {
+                    let left = nosignal::WAIT.saturating_sub(since.elapsed()).as_secs() + 1;
+                    title(ui, &format!("Looking for a monitor on the {name} port… {left} s"), AMBER);
+                    body(ui, "Push the plug in firmly at both ends and check that the monitor is on.");
+                    close |= ui.button("Cancel").clicked();
+                }
+                Step::Swapping(found) => {
+                    match found {
+                        Swap::Nothing => {
+                            title(ui, "Try the same cable and monitor on a port that works", TEXT);
+                            body(
+                                ui,
+                                "Move that same cable, with the same monitor, to a port that already worked. \
+                                 Does the picture show there?",
+                            );
+                        }
+                        Swap::KnownGood => {
+                            title(ui, "The monitor appeared on a port that works", GREEN);
+                            body(
+                                ui,
+                                "If it's the same cable and monitor, they're fine and the other port is the likely \
+                                 cause. Is it the same cable and monitor?",
+                            );
+                        }
+                        Swap::Untested => {
+                            title(ui, "A monitor appeared on a port that hadn't been tested", AMBER);
+                            body(
+                                ui,
+                                "If it's the same port as before, it works after all: cancel this check. If you \
+                                 moved the same cable to a different port, the first port is the likely cause.",
+                            );
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(primary("It works on the other port")).clicked() {
+                            record = true;
+                            check.step = Step::PortFailed;
+                        }
+                        if ui.button("It doesn't work there either").clicked() {
+                            check.step = Step::CableSuspect;
+                        }
+                        close |= ui.button("Cancel").clicked();
+                    });
+                }
+                Step::Appeared => {
+                    title(ui, "The monitor showed up: the port works", GREEN);
+                    body(ui, "It just took a while to answer. Nothing was recorded as failed.");
+                    close |= ui.button("Close").clicked();
+                }
+                Step::PortFailed => {
+                    title(ui, &format!("{name} port recorded as not working"), RED);
+                    body(
+                        ui,
+                        "It's in the list below and in the report. Before blaming the card, check the port for dust \
+                         or bent pins and try once more with the PC turned off and on again.",
+                    );
+                    close |= ui.button("Close").clicked();
+                }
+                Step::CableSuspect => {
+                    title(ui, "The cable, adapter or monitor is the likely cause", AMBER);
+                    body(
+                        ui,
+                        "It fails on a port that works, so this says nothing bad about the card. The port was not \
+                         recorded as failed. Test it again with another cable and without adapters.",
+                    );
+                    close |= ui.button("Close").clicked();
+                }
+            }
+        });
+        if record {
+            self.dead.push(DeadPort {
+                adapter: gpu.adapter,
+                kind: check.kind,
+                at: now_hms(),
+            });
+            self.push_log(
+                format!("{name} port recorded as not working: {DEAD_NOTE}"),
+                RED,
+            );
+        }
+        if !close {
+            self.no_signal = Some(check);
+        }
+    }
+
     fn verified_list(&mut self, ui: &mut egui::Ui, gpu: &Gpu) {
         let rows: Vec<(
             PortKey,
@@ -1134,16 +1360,20 @@ impl App {
                 )
             })
             .collect();
-        section_title(
-            ui,
-            "Verified ports",
-            "each port that has shown a picture during this test",
-        );
+        section_title(ui, "Tested ports", "each port checked during this test");
         let mut toggle: Option<PortKey> = None;
+        let dead: Vec<(usize, ConnectorKind, String)> = self
+            .dead
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.adapter == gpu.adapter)
+            .map(|(i, d)| (i, d.kind, d.at.clone()))
+            .collect();
+        let mut remove_dead: Option<usize> = None;
         card(PANEL).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if rows.is_empty() {
-                ui.label(RichText::new("Nothing verified yet.").color(FAINT));
+            if rows.is_empty() && dead.is_empty() {
+                ui.label(RichText::new("Nothing tested yet.").color(FAINT));
                 return;
             }
             for (i, (key, order, kind, desc, at, state, warnings)) in rows.iter().enumerate() {
@@ -1182,7 +1412,38 @@ impl App {
                     });
                 }
             }
+            for (i, (index, kind, at)) in dead.iter().enumerate() {
+                if i > 0 || !rows.is_empty() {
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 14.0, RED.gamma_multiply(0.16));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, "!", FontId::proportional(14.0), RED);
+                    ui.label(RichText::new("Dead port").strong());
+                    pill(ui, kind.label(), kind_color(*kind));
+                    ui.label(RichText::new("Nothing detected").color(MUTED)).on_hover_text(DEAD_NOTE);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new(RichText::new("Remove").size(12.0)))
+                            .on_hover_text("Recorded by mistake, or the port works now")
+                            .clicked()
+                        {
+                            remove_dead = Some(*index);
+                        }
+                        ui.label(RichText::new(format!("recorded {at}")).size(12.0).color(FAINT));
+                        pill(ui, "no signal", RED);
+                    });
+                });
+            }
         });
+        if let Some(i) = remove_dead {
+            let d = self.dead.remove(i);
+            self.push_log(
+                format!("{} port removed from the failed ports", d.kind.label()),
+                MUTED,
+            );
+        }
         if let Some(k) = toggle {
             if let Some(v) = self.verified.get_mut(&k) {
                 v.state = if v.state.bad() {
@@ -1212,7 +1473,8 @@ impl App {
                 .replace('>', "&gt;")
         };
         let verified = self.verified_for(gpu);
-        let problems = verified.iter().filter(|(_, v)| v.state.bad()).count();
+        let dead = self.dead_for(gpu);
+        let problems = verified.iter().filter(|(_, v)| v.state.bad()).count() + dead.len();
         let ok_kind = |k: ConnectorKind| {
             verified
                 .iter()
@@ -1251,6 +1513,14 @@ impl App {
                 esc(&v.warnings.join(" "))
             );
         }
+        for d in &dead {
+            rows += &format!(
+                "<tr><td><b>Dead port</b></td><td>{}</td><td>-</td><td>-</td><td>-</td><td>{}</td><td class=\"bad\">no signal</td><td class=\"muted\">{}</td></tr>\n",
+                d.kind.label(),
+                d.at,
+                DEAD_NOTE
+            );
+        }
         if rows.is_empty() {
             rows = "<tr><td colspan=8 class=muted>No port was verified.</td></tr>".into();
         }
@@ -1276,9 +1546,9 @@ th{{color:#8a92a3;font-weight:600;font-size:13px}}</style></head><body><div clas
 <div class="card"><div class="verdict {vclass}">{verdict}</div>
 <p><b>{gpu}</b><br><span class="muted">Driver {drv} · {vram} · {outs} outputs reported by the driver</span></p>
 <p class="muted">{expected}</p></div>
-<div class="card"><table><tr><th>Port</th><th>Type</th><th>Monitor</th><th>Mode</th><th>Colour</th><th>Verified</th><th>Result</th><th>Notes</th></tr>
+<div class="card"><table><tr><th>Port</th><th>Type</th><th>Monitor</th><th>Mode</th><th>Colour</th><th>Time</th><th>Result</th><th>Notes</th></tr>
 {rows}</table></div>
-<p class="muted">"Signal sent": Windows drives a signal through the port. "Picture confirmed": the tester saw the picture. "No picture": nobody confirmed a picture within 20 seconds, so the monitor probably rejected the signal or the cable/adapter failed. "Problem": the tester saw a bad picture.</p>
+<p class="muted">"Signal sent": Windows drives a signal through the port. "Picture confirmed": the tester saw the picture. "No picture": nobody confirmed a picture within 20 seconds, so the monitor probably rejected the signal or the cable/adapter failed. "Problem": the tester saw a bad picture. "No signal": nothing was detected on that port, but the same cable and monitor worked on another one.</p>
 </div></body></html>"#,
             ver = env!("CARGO_PKG_VERSION"),
             gpu = esc(&gpu.name),
