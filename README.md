@@ -1,8 +1,8 @@
 # Port Check
 
-A small Windows app that checks that every display output (DisplayPort / HDMI) on a graphics card works.
+A small Windows app that checks that every display output (DisplayPort / HDMI) on a graphics card works. In English and Spanish.
 
-![Port Check showing an RTX 3070 with a DisplayPort and an HDMI monitor verified](assets/screenshot.png)
+![Port Check on an RTX 3070, asking to confirm the picture on the first port](assets/screenshot.png)
 
 ## Install
 
@@ -14,11 +14,17 @@ Nothing to install. Download `PortCheck.exe` (about 6 MB) from the [latest relea
 ## How to test the ports
 
 1. Open **PortCheck.exe**. It finds the NVIDIA card and shows every monitor that's connected.
-2. Set the port counts to match the back of the card with **−/+**. The default is 3× DisplayPort and 1× HDMI, which is the usual layout on the RTX 3070 and RTX 4060 Ti.
-3. Plug a monitor into one port. Within a second it shows up under **Connected now** and gets a letter (Port A, B…). That monitor then asks **Can you see this picture?** Click it or press Enter to confirm.
-4. Click **Test pattern** to fill that monitor with colour bars. Click or press Space to cycle through solid white, red, green, blue, black, a gradient (to spot dead pixels and banding) and a motion test (a moving bar that shows flicker, sparkles or drop-outs from a bad port or cable). Press Esc to close.
+2. Check the port counts. The app fills in the usual layout for GeForce cards from the GTX 10 to the RTX 50 series, but brands differ: match it to the back of your card with **−/+** and **Add type**.
+3. Follow **Next step**: it always shows the one thing to do now. Plug a monitor into one port. Within a second it shows up under **Connected now** and gets a letter (Port A, B…). That monitor then asks **Can you see this picture?** Click it or press Enter to confirm.
+4. For a closer look, click **Test pattern** to fill that monitor with colour bars. Click or press Space to cycle through solid white, red, green, blue, black, a gradient (to spot dead pixels and banding) and a motion test (a moving bar that shows flicker, sparkles or drop-outs from a bad port or cable). Press Esc to close.
    If the picture looks wrong, click **Mark problem** on that port in **Tested ports**.
-5. Move the cable to the next port and repeat. When the ring shows every port, the card's outputs are working.
+5. Move the cable to the next port and repeat. When the whole ring is green, the card's outputs are working.
+
+A port only counts as working when you confirm the picture:
+
+- **Green:** you confirmed the picture.
+- **Amber:** Windows sends a signal, but nobody has confirmed that the picture shows.
+- **Red:** no picture, a problem you marked, or a dead port.
 
 ## When a port doesn't give a picture
 
@@ -29,7 +35,8 @@ The app looks for the problems Windows can see and explains each one on the port
 - **The signal is below the monitor's native resolution or refresh rate**, for example 4K at 30 Hz. The cable or adapter can't carry enough bandwidth.
 - **Connected through a DVI or VGA adapter.** Passive adapters often limit the resolution or give no signal at all.
 - **The connection keeps dropping.** The link went up and down three or more times within a minute.
-- **Detected · no picture.** Windows sees the monitor but isn't using it. Click **Display settings** and pick *Extend these displays*.
+- **Detected, turned off.** Windows sees the monitor but isn't using it. Click **Display settings** and pick *Extend these displays*.
+- **The monitor is on the motherboard.** If it's plugged into another graphics adapter, such as the processor's integrated graphics, the app says so and asks you to move the cable to the card.
 
 ### When nothing shows up at all
 
@@ -40,15 +47,24 @@ Click **Plugged in a monitor and nothing shows up?** to find out why. The app wa
 - **It works there:** the first port is the likely cause. It's recorded as a dead port, in the app and in the report.
 - **It doesn't work there either:** the cable, adapter or monitor is the likely cause, and the port isn't recorded as failed.
 
-**No picture? Troubleshooting** in the app lists more things to try. To skip the confirm question, untick **Confirm picture**.
+**No picture? Troubleshooting** in the app lists more things to try. To stop the app from asking by itself on each new port, untick **Options → Ask on each new port**; you can still use **Check picture**.
 
 ## More
 
-Each port card also shows the monitor's colour depth (8-bit / 10-bit) and whether HDR is on, and the GPU header shows the driver version. The app plays a chime when a port works and an error sound when it doesn't, and flashes in the taskbar, so you can follow along from behind the PC. Turn the sounds off with **Sound**.
+Each port card also shows the monitor's colour depth (8-bit / 10-bit) and whether HDR is on, and the GPU header shows the driver version. The app plays a chime when a port works and an error sound when it doesn't, and flashes in the taskbar, so you can follow along from behind the PC. Turn the sounds off in **Options**.
 
 The interface scales with the window: maximize it for larger text and buttons, or shrink it to keep it in a corner.
 
 When you're done, click **Save report** to put an HTML summary on the Desktop (GPU, driver, every port tested and its result). It's handy for sending the result to someone.
+
+The app follows the Windows language (Spanish or English). Switch with the button at the top, or start it with `PortCheck.exe --lang es` or `--lang en`.
+
+## Compatibility
+
+Detection uses standard Windows functions, not anything specific to one model, so it should work on every GeForce from the GTX 10 to the RTX 50 series. So far it has only been tested on an RTX 3070.
+
+- The USB-C port on some RTX 20 cards can show up as one more DisplayPort. The app counts it as the USB-C port once all the DisplayPorts are tested.
+- Laptops vary too much for a preset, so set the ports by hand.
 
 ## Build from source
 
@@ -65,7 +81,7 @@ Requires Rust (stable, MSVC toolchain).
 - `src/pattern.rs` draws a borderless Win32/GDI window that covers exactly one monitor. It's used for the test patterns and the "Can you see this picture?" prompt.
 - `src/main.rs` is the egui/eframe interface. It polls once per second.
 
-The driver often reports more outputs than the card physically has, for example the 3070 reports 6. That's because a DisplayPort connector can also drive HDMI/DVI adapters. The type of an empty output is only a guess, so a port counts as verified only when a monitor really displays a picture on it.
+The driver often reports more outputs than the card physically has, for example the 3070 reports 6. That's because a DisplayPort connector can also drive HDMI/DVI adapters. The type of an empty output is only a guess, so a port is tested only by plugging a monitor into it.
 
 ## Project structure
 
@@ -74,6 +90,9 @@ src/main.rs      UI
 src/display.rs   output detection
 src/pattern.rs   full-screen test pattern
 src/nosignal.rs  guided check for ports where nothing is detected
+src/guide.rs     counts the results and picks the next step
+src/profile.rs   usual port layout per GeForce model
+src/lang.rs      English / Spanish texts
 examples/        dev helpers (list outputs, pattern demo)
 ```
 

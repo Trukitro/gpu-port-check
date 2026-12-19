@@ -18,6 +18,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use crate::lang::tr;
+use crate::trf;
+
 const CLASS_NAME: PCWSTR = w!("GpuPortCheckPattern");
 const PATTERN_COUNT: u32 = 8;
 const MOTION_MODE: u32 = 7;
@@ -369,19 +372,21 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
                             .as_secs()
                             + 1;
                         (
-                            wide("Can you see this picture?"),
+                            wide(tr("Can you see this picture?", "¿Ves esta imagen?")),
                             s.title.clone(),
-                            wide(&format!(
-                                "Click or Enter = yes   ·   Esc = it looks wrong   ·   no answer in {left} s = no picture"
+                            wide(&trf!(
+                                "Click or Enter = yes   ·   Esc = it looks wrong   ·   no answer in {left} s = no picture",
+                                "Clic o Enter = sí   ·   Esc = se ve mal   ·   sin respuesta en {left} s = no hay imagen"
                             )),
                         )
                     }
                     None => (
                         s.title.clone(),
                         s.subtitle.clone(),
-                        wide(
+                        wide(tr(
                             "Click or Space: next pattern   ·   Right click: back   ·   Esc: close",
-                        ),
+                            "Clic o Espacio: siguiente   ·   Clic derecho: anterior   ·   Esc: cerrar",
+                        )),
                     ),
                 };
                 text(
@@ -421,7 +426,7 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
                     },
                     unit / 2,
                     400,
-                    rgb(130, 136, 150),
+                    rgb(175, 182, 196),
                 );
             }
             1 => fill(hdc, 0, 0, w, h, rgb(255, 255, 255)),
@@ -440,7 +445,10 @@ unsafe fn paint(hdc: HDC, rc: RECT, s: &State) {
                 fill(hdc, 0, y - 6, w, y + 6, rgb(118, 214, 120));
                 text(
                     hdc,
-                    &wide("Motion test — watch for flicker, sparkles or the picture dropping out"),
+                    &wide(tr(
+                        "Motion test — watch for flicker, sparkles or the picture dropping out",
+                        "Prueba de movimiento — busca parpadeos, chispas o cortes de imagen",
+                    )),
                     RECT {
                         left: 0,
                         top: h - 90,

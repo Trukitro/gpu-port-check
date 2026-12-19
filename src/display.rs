@@ -12,6 +12,8 @@ use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID}
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
 use windows::core::Interface;
 
+use crate::lang::tr;
+
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
 pub const VENDOR_AMD: u32 = 0x1002;
 pub const VENDOR_INTEL: u32 = 0x8086;
@@ -49,8 +51,8 @@ impl ConnectorKind {
             Self::UsbC => "USB-C",
             Self::Dvi => "DVI",
             Self::Vga => "VGA",
-            Self::Internal => "Built-in",
-            Self::Other => "Output",
+            Self::Internal => tr("Built-in", "Integrado"),
+            Self::Other => tr("Output", "Salida"),
         }
     }
 
@@ -420,7 +422,10 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
         let monitor = info
             .map(|i| i.monitor)
             .filter(|m| !m.is_empty() && rt.connected)
-            .or_else(|| rt.connected.then(|| "Unknown monitor".to_string()));
+            .or_else(|| {
+                rt.connected
+                    .then(|| tr("Unknown monitor", "Monitor desconocido").to_string())
+            });
 
         let gpu = gpus.entry(key.adapter).or_insert_with(|| {
             let a = adapters.get(&key.adapter);
@@ -452,9 +457,29 @@ pub fn enumerate() -> Result<Vec<Gpu>, String> {
         });
     }
 
+    // An NVIDIA card the display driver lists no outputs for (e.g. every monitor is on
+    // the motherboard) still has to show up.
+    for (key, a) in adapters {
+        if a.vendor == VENDOR_NVIDIA && !gpus.contains_key(&key) {
+            gpus.insert(
+                key,
+                Gpu {
+                    adapter: key,
+                    name: a.name,
+                    vendor: a.vendor,
+                    vram_mb: a.vram_mb,
+                    driver_version: a.driver,
+                    ports: Vec::new(),
+                },
+            );
+        }
+    }
+
     let mut out: Vec<Gpu> = gpus
         .into_values()
-        .filter(|g| g.vendor != VENDOR_MICROSOFT && !g.ports.is_empty())
+        .filter(|g| {
+            g.vendor != VENDOR_MICROSOFT && (g.vendor == VENDOR_NVIDIA || !g.ports.is_empty())
+        })
         .collect();
     for g in &mut out {
         // Target ids follow the driver's connector order; keep that within each kind.
