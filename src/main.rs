@@ -25,6 +25,10 @@ const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 const RED: Color32 = Color32::from_rgb(248, 113, 113);
 const ACCENT: Color32 = Color32::from_rgb(118, 214, 120);
 
+/// Window size the layout is designed for; other sizes scale from here.
+const DESIGN_SIZE: Vec2 = vec2(1020.0, 780.0);
+const MIN_ZOOM: f32 = 0.75;
+const MAX_ZOOM: f32 = 2.0;
 const POLL_EVERY: Duration = Duration::from_millis(1000);
 /// How long the "Can you see this picture?" prompt waits before assuming no picture.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(20);
@@ -469,7 +473,30 @@ impl App {
     }
 }
 
+/// UI scale for a window of `size` (in OS points, i.e. before our own zoom).
+/// Rounded to 5% steps so fonts aren't re-rendered on every pixel of a resize.
+fn zoom_for(size: Vec2) -> f32 {
+    let fit = (size.x / DESIGN_SIZE.x).min(size.y / DESIGN_SIZE.y);
+    ((fit * 20.0 + 0.01).floor() / 20.0).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Scales the whole UI with the window, so it grows when maximized and shrinks
+/// in a small window.
+fn fit_to_window(ctx: &egui::Context) {
+    // The current size is in already-zoomed points: undo that to get OS points.
+    let size = ctx.viewport_rect().size() * ctx.zoom_factor();
+    if size.x < 100.0 || size.y < 100.0 {
+        return; // minimized
+    }
+    let zoom = zoom_for(size);
+    if (zoom - ctx.zoom_factor()).abs() > 0.001 {
+        ctx.set_zoom_factor(zoom);
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
+    // The zoom follows the window size (see `fit_to_window`), not Ctrl +/-.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = PANEL;
@@ -664,6 +691,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        fit_to_window(ui.ctx());
         ui.painter().rect_filled(ui.max_rect(), 0.0, BG);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -671,7 +699,6 @@ impl eframe::App for App {
                 Frame::new()
                     .inner_margin(Margin::symmetric(28, 22))
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(1100.0));
                         self.header(ui);
                         if let Some(e) = &self.error {
                             card(Color32::from_rgb(40, 20, 22)).show(ui, |ui| {
@@ -958,19 +985,28 @@ impl App {
             return;
         }
         let mut recheck: Option<Port> = None;
-        ui.horizontal_wrapped(|ui| {
-            for p in connected {
-                if self.port_card(ui, p) {
-                    recheck = Some(p.clone());
+        // As many equal columns as fit, stretched to fill the full width.
+        const MIN_CARD: f32 = 380.0;
+        let gap = ui.spacing().item_spacing.x;
+        let avail = ui.available_width();
+        let fit = ((avail + gap) / (MIN_CARD + gap)).floor().max(1.0) as usize;
+        let cols = fit.min(connected.len().max(2));
+        let card_width = (avail - gap * (cols - 1) as f32) / cols as f32;
+        for row in connected.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                for p in row {
+                    if self.port_card(ui, p, card_width) {
+                        recheck = Some((*p).clone());
+                    }
                 }
-            }
-        });
+            });
+        }
         if let Some(p) = recheck {
             self.start_confirm(&p);
         }
     }
 
-    fn port_card(&self, ui: &mut egui::Ui, p: &Port) -> bool {
+    fn port_card(&self, ui: &mut egui::Ui, p: &Port, width: f32) -> bool {
         let kc = kind_color(p.kind);
         let v = self.verified.get(&p.key);
         let state = v.map(|v| v.state);
@@ -978,7 +1014,7 @@ impl App {
         let warnings = diagnose(p, flaps);
         let mut recheck = false;
         card(PANEL).show(ui, |ui| {
-            ui.set_width(330.0);
+            ui.set_width(width - 38.0); // minus the card's margins and border
             ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 pill(ui, p.kind.short(), kc);
@@ -1360,8 +1396,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Port Check — GPU display output tester")
-            .with_inner_size([1020.0, 780.0])
-            .with_min_inner_size([760.0, 560.0])
+            .with_inner_size(DESIGN_SIZE)
+            .with_min_inner_size(DESIGN_SIZE * MIN_ZOOM)
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
                 width: 64,
@@ -1374,4 +1410,20 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_follows_window_size() {
+        assert_eq!(zoom_for(DESIGN_SIZE), 1.0);
+        assert_eq!(zoom_for(DESIGN_SIZE * MIN_ZOOM), MIN_ZOOM);
+        assert_eq!(zoom_for(vec2(300.0, 200.0)), MIN_ZOOM);
+        assert_eq!(zoom_for(vec2(7680.0, 4320.0)), MAX_ZOOM);
+        // Maximized on 1080p and 1440p: height is the limit, so nothing is cut off.
+        assert_eq!(zoom_for(vec2(1920.0, 1009.0)), 1.25);
+        assert_eq!(zoom_for(vec2(2560.0, 1369.0)), 1.75);
+    }
 }
